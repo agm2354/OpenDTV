@@ -1,8 +1,23 @@
 # OpenDTV
 
-**An open source Android ISDB-T player application built for ISDB-T compliant TV dongle tuners.**
+**A lightweight Android network TV server for GMA Now / PT275 ISDB-T USB dongles.**
 
-OpenDTV lets you watch free-to-air digital TV on your Android phone, tablet, or TV box by plugging in a USB ISDB-T dongle. It talks to the tuner directly over USB host (OTG), so no vendor app is needed. It also includes a transport stream analyzer, EPG, closed captions, a full ARIB data broadcast (BML) viewer, and a multi-country EWBS emergency alert system.
+This fork uses an Android device and one or more USB tuners to provide live TV streams and an XMLTV program guide to clients on your local network. The app opens to a server control screen; it does not expose the inherited local video player or Android TV input. Channel scanning remains available to set up the server.
+
+## Network TV Server
+
+After scanning channels, enable the server in the app. It supports automatic server startup when the app opens and serves:
+
+- `http://<device-IP>:9981/` — status page, channel list, tuner availability, and signal messages
+- `http://<device-IP>:9981/playlist.m3u` — playlist for VLC and other M3U clients
+- `http://<device-IP>:9981/epg.xml` — XMLTV guide from scanned and currently received EPG data
+- `/stream/<service-id>/<frequency-khz>.ts` — live MPEG-TS over HTTP
+
+Each active stream reserves one connected tuner, so multiple simultaneous viewers require multiple dongles. The server reports when a tuner is unavailable or a channel has weak/no signal, and it retries after a USB tuner reconnects. Android requires USB permission for each tuner.
+
+This is a simple HTTP/M3U/XMLTV server, **not** Tvheadend's HTSP protocol or admin interface. It has no authentication or encryption; use it only on a trusted local network. The detailed fork-specific setup and limitations are in [`opendtv/README.md`](opendtv/README.md).
+
+> **Fork note:** The inherited sections below document features from the upstream OpenDTV app. They are not exposed in this server-focused fork unless stated above.
 
 ![Platform](https://img.shields.io/badge/platform-Android%205.0%2B-green)
 ![Min SDK](https://img.shields.io/badge/minSdk-21-blue)
@@ -98,17 +113,11 @@ OpenDTV detects emergency signalling in the broadcast and warns you on screen an
 1. Download the latest APK from the [Releases](../../releases) page.
 2. Plug the dongle into your device with an OTG adapter.
 3. Open OpenDTV and allow the USB permission prompt.
-4. Open the menu and choose **Auto Scan** to find channels.
-5. Pick a channel and start watching.
-6. Go to **Settings > EWBS** and set your country and area so alerts are matched to your location.
+4. Choose **Scan channels** to populate the channel list and EPG.
+5. Start the server from the launcher. Optionally enable **Start server automatically when OpenDTV opens**.
+6. On another device on the same trusted network, open the status page at the address shown in the app, or add its M3U playlist to a TV client.
 
-### Using with Live Channels (Android TV / TV box)
-1. Install the APK, plug in the dongle, and allow USB permission.
-2. Open **Live Channels > Settings > Channel sources** (or the *OpenDTV channel scan* icon on the launcher).
-3. Choose **OpenDTV ISDB-T** and run a **Quick scan** or **Full scan**.
-4. Watch from Live Channels.
-
-Notes: one tuner means one viewing session at a time. EPG times are based on the offset between the broadcast clock and your device clock, so make sure your device date and time are correct.
+Each concurrent stream needs a separate tuner. EPG times are based on broadcast data; rescan channels periodically to refresh the saved guide.
 
 ---
 
