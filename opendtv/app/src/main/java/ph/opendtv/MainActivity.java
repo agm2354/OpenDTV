@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.util.Base64;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -102,9 +103,12 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
     private static final String PREFS = "opendtv_prefs";
     private static final String PREF_FAV = "favorites";
     private static final String PREF_CHANNELS = "saved_channels";
+    private static final String PREF_EPG = "saved_epg";
+    private static final int MAX_SAVED_EPG_EVENTS = 1000;
     private static final String PREF_ASPECT = "aspect_mode";
     private static final String PREF_LAST_SID = "last_service_id";
     private static final String PREF_LAST_KHZ = "last_khz";
+    public static final String EXTRA_SCAN_ONLY = "scan_only";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final TsPipe pipe = new TsPipe(4 * 1024 * 1024);   // service-filtered TS only (a few Mbit/s): ~10 s of video
@@ -184,6 +188,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
 
     private volatile boolean scanning;
     private volatile boolean scanCancel;
+    private boolean scanOnly;
 
     public static final class ChannelEntry {
         public int khz;
@@ -198,6 +203,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        scanOnly = getIntent().getBooleanExtra(EXTRA_SCAN_ONLY, false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
@@ -259,13 +265,19 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
             }
         });
 
+        currentTab = scanOnly ? 3 : 0;
         layoutKey = layoutKeyOf(getResources().getConfiguration());
         bindLayout();
+        if (scanOnly) {
+            View playerFrame = findViewById(R.id.player_frame);
+            if (playerFrame != null) playerFrame.setVisibility(View.GONE);
+            tabLayout.setVisibility(View.GONE);
+        }
 
         currentChannelEntry = pickStartChannel();
         showCurrentChannel();
 
-        initTuner();
+        if (!scanOnly) initTuner();
     }
 
     /** 0/1 = portrait/landscape, +2 on a tablet-sized screen: the three layout sets we ship. */
@@ -596,6 +608,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
+        if (scanOnly) return true;
         getMenuInflater().inflate(R.menu.menu_main, menu);
         recordMenuItem = menu.findItem(R.id.action_record);
         MenuItem hw = menu.findItem(R.id.action_hardware_decoder);
@@ -611,6 +624,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
 
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
+        if (scanOnly) return true;
         int id = item.getItemId();
         if (id == R.id.action_scan) {
             startFullScan();
@@ -987,7 +1001,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
         super.onNewIntent(intent);
         setIntent(intent);
         // USB_DEVICE_ATTACHED re-delivers to this singleTop activity
-        if (!tunerReady) initTuner();
+        if (!scanOnly && !tunerReady) initTuner();
     }
 
     @Override
@@ -996,7 +1010,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
         ui.removeCallbacks(ewbsTick);
         ui.post(ewbsTick);
         hideSystemBars();
-        if (!tunerReady && !scanning) initTuner();
+        if (!scanOnly && !tunerReady && !scanning) initTuner();
     }
 
     @Override
@@ -1063,6 +1077,12 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
                     .append(ce.service.virtualNumber).append('\n');
         }
         editor.putString(PREF_CHANNELS, sb.toString()).apply();
+    }
+
+    private void saveScannedEpg(List<String> rows) {
+        StringBuilder sb = new StringBuilder();
+        for (String row : rows) sb.append(row).append('\n');
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_EPG, sb.toString()).apply();
     }
 
     private void loadChannels() {
@@ -1204,6 +1224,10 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
                     "Scan specific UHF channel frequency with signal meter",
                     R.drawable.ic_tune,
                     this::showManualScanDialog));
+            if (scanOnly) {
+                recyclerView.setAdapter(new ph.opendtv.ui.SettingAdapter(this, items));
+                return;
+            }
             boolean isRecording = currentPacketSink != null && currentPacketSink.isRecording();
             items.add(new ph.opendtv.ui.SettingAdapter.SettingItem(
                     isRecording ? "Stop Channel Recording" : "Record Channel",
@@ -1277,6 +1301,11 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
     }
 
     private void selectAndPlayChannel(ChannelEntry entry) {
+        if (scanOnly) {
+            Toast.makeText(this, "Channel playback is disabled in server setup.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (bml != null) bml.close();        // the cached page belongs to the old channel
         currentChannelEntry = entry;
         saveLastChannel(entry);
@@ -1904,6 +1933,7 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
 
         List<Integer> freqs = new ArrayList<>();
         for (int f = 473143; f <= 695143; f += 6000) freqs.add(f);
+        List<String> scannedEpg = new ArrayList<>();
 
         showScanProgress(freqs.size());
 
@@ -1941,6 +1971,18 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
 
                 for (ServiceInfo s : d.getServices()) {
                     if (!s.pmtSeen || s.streams.isEmpty() || !s.hasVideo()) continue;
+                    for (EpgEvent event : d.getEvents(s.serviceId)) {
+                        if (scannedEpg.size() >= MAX_SAVED_EPG_EVENTS) break;
+                        String name = Base64.encodeToString(trim(event.name, 256)
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                Base64.NO_WRAP);
+                        String text = Base64.encodeToString(trim(event.text, 512)
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                Base64.NO_WRAP);
+                        scannedEpg.add(khz + "|" + s.serviceId + "|" + event.eventId + "|"
+                                + event.startMs + "|" + event.durationSec + "|" + event.runningStatus
+                                + "|" + name + "|" + text);
+                    }
                     boolean exists = false;
                     for (ChannelEntry ce : allChannels) {
                         if (ce.service.serviceId == s.serviceId) {
@@ -1956,11 +1998,21 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
             scanning = false;
             dismissScanDialog();
             saveChannels();
+            saveScannedEpg(scannedEpg);
+            if (scanOnly) {
+                hub.detachSink(MainActivity.this);
+                hub.shutdown();
+                hub.release(MainActivity.this);
+            }
             ui.post(() -> {
                 Toast.makeText(MainActivity.this, "Scan complete. Found " + allChannels.size() + " channel(s).", Toast.LENGTH_LONG).show();
                 updateContentAdapter();
                 currentChannelEntry = pickStartChannel();
                 showCurrentChannel();
+                if (scanOnly) {
+                    finish();
+                    return;
+                }
                 if (currentChannelEntry != null) {
                     saveLastChannel(currentChannelEntry);
                     tunerReady = true;
@@ -1968,6 +2020,11 @@ public class MainActivity extends AppCompatActivity implements TunerHub.Owner {
                 }
             });
         }, "FullScanThread").start();
+    }
+
+    private static String trim(String value, int maxLength) {
+        if (value == null) return "";
+        return value.length() <= maxLength ? value : value.substring(0, maxLength);
     }
 
     private static boolean allNamed(TsDemux d) {

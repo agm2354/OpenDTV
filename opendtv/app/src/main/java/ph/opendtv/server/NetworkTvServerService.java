@@ -1,0 +1,918 @@
+package ph.opendtv.server;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
+import android.os.Build;
+import android.os.IBinder;
+import android.util.Base64;
+import android.util.Log;
+
+import androidx.core.content.ContextCompat;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import ph.opendtv.source.SignalStatus;
+import ph.opendtv.source.TsSource;
+import ph.opendtv.source.UsbTunerSource;
+import ph.opendtv.ts.EpgEvent;
+import ph.opendtv.ts.ServiceFilter;
+import ph.opendtv.ts.ServiceInfo;
+import ph.opendtv.ts.TsDemux;
+import ph.opendtv.ts.TsPipe;
+
+/**
+ * Small LAN TV server: M3U channel list, XMLTV EPG, and MPEG-TS over HTTP.
+ * Each live stream reserves one USB tuner. The service deliberately stays up with no tuner attached,
+ * so its status page can explain the problem and USB attach can recover an interrupted stream.
+ */
+public final class NetworkTvServerService extends Service {
+    private static final String TAG = "OpenDTV-Server";
+    public static final String ACTION_USB_PERMISSION = "ph.opendtv.server.USB_PERMISSION";
+    public static final String ACTION_STATUS = "ph.opendtv.server.STATUS";
+    public static final int PORT = 9981;
+    private static final int NOTIFICATION_ID = 28;
+    private static final String CHANNEL_ID = "network_tv_server";
+    private static final String PREFS = "opendtv_prefs";
+    private static final String PREF_CHANNELS = "saved_channels";
+    private static final String PREF_EPG = "saved_epg";
+
+    private final Object tunerLock = new Object();
+    private final Map<String, TunerNode> tuners = new HashMap<>();
+    private final Set<String> permissionPending = new HashSet<>();
+    private final Set<String> permissionDenied = new HashSet<>();
+    private final Set<Socket> clients = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<StreamSession> sessions = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final ExecutorService clientWorkers = Executors.newFixedThreadPool(32);
+    private final ExecutorService tunerWorkers = Executors.newCachedThreadPool();
+    private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
+    private volatile boolean stopping;
+    private volatile boolean serverListening;
+    private volatile ServerSocket serverSocket;
+    private volatile String lastStatus = "Waiting for tuner.";
+    private UsbManager usbManager;
+    private BroadcastReceiver usbReceiver;
+    private BroadcastReceiver permissionReceiver;
+
+    private static final class Channel {
+        final int frequencyKhz;
+        final int serviceId;
+        final String name;
+        final String provider;
+        final String virtualNumber;
+
+        Channel(int frequencyKhz, int serviceId, String name, String provider, String virtualNumber) {
+            this.frequencyKhz = frequencyKhz;
+            this.serviceId = serviceId;
+            this.name = name;
+            this.provider = provider;
+            this.virtualNumber = virtualNumber;
+        }
+
+        String key() {
+            return serviceId + "-" + frequencyKhz;
+        }
+    }
+
+    private static final class TunerNode {
+        final UsbDevice device;
+        final UsbTunerSource source;
+        final Object operationLock = new Object();
+        volatile TsDemux demux = new TsDemux();
+        volatile boolean initializing = true;
+        volatile boolean ready;
+        volatile int frequencyKhz = -1;
+        volatile String error = "";
+        volatile StreamSession active;
+
+        TunerNode(UsbDevice device, UsbTunerSource source) {
+            this.device = device;
+            this.source = source;
+        }
+    }
+
+    private static final class StreamSession {
+        final Channel channel;
+        volatile TunerNode tuner;
+        volatile TsPipe pipe = new TsPipe(2 * 1024 * 1024);
+        volatile String status = "Waiting for tuner.";
+        volatile boolean closed;
+
+        StreamSession(Channel channel) {
+            this.channel = channel;
+        }
+
+        void tunerLost(TunerNode lost) {
+            if (tuner == lost) {
+                tuner = null;
+                status = "Tuner disconnected; waiting to reconnect.";
+                pipe.close();
+            }
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        registerUsbReceivers();
+        createNotificationChannel();
+        startHttpServer();
+        monitor.scheduleWithFixedDelay(() -> {
+            try {
+                discoverTuners();
+            } catch (RuntimeException e) {
+                lastStatus = "Tuner discovery failed: " + e.getMessage();
+                Log.e(TAG, lastStatus, e);
+                publishStatus();
+            }
+        }, 0, 2, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startForeground(NOTIFICATION_ID, buildNotification());
+        publishStatus();
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        stopping = true;
+        serverListening = false;
+        lastStatus = "Server is stopped.";
+        publishStatus();
+        if (usbReceiver != null) unregisterReceiver(usbReceiver);
+        if (permissionReceiver != null) unregisterReceiver(permissionReceiver);
+        ServerSocket server = serverSocket;
+        if (server != null) {
+            try {
+                server.close();
+            } catch (IOException ignored) {
+            }
+        }
+        for (Socket client : clients) {
+            try {
+                client.close();
+            } catch (IOException ignored) {
+            }
+        }
+        for (StreamSession session : sessions) closeSession(session);
+        List<TunerNode> active;
+        synchronized (tunerLock) {
+            active = new ArrayList<>(tuners.values());
+            tuners.clear();
+        }
+        for (TunerNode node : active) {
+            synchronized (node.operationLock) {
+                node.source.stop();
+            }
+        }
+        monitor.shutdownNow();
+        tunerWorkers.shutdownNow();
+        clientWorkers.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void registerUsbReceivers() {
+        usbReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                discoverTuners();
+            }
+        };
+        IntentFilter usbFilter = new IntentFilter();
+        usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        ContextCompat.registerReceiver(this, usbReceiver, usbFilter, ContextCompat.RECEIVER_EXPORTED);
+
+        permissionReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                UsbDevice device = usbDeviceExtra(intent);
+                if (device == null) return;
+                synchronized (tunerLock) {
+                    permissionPending.remove(device.getDeviceName());
+                }
+                if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        && usbManager.hasPermission(device)) {
+                    synchronized (tunerLock) {
+                        permissionDenied.remove(device.getDeviceName());
+                    }
+                    startTuner(device);
+                } else {
+                    synchronized (tunerLock) {
+                        permissionDenied.add(device.getDeviceName());
+                    }
+                    lastStatus = "USB permission was not granted for the GMA Now tuner.";
+                }
+            }
+        };
+        ContextCompat.registerReceiver(this, permissionReceiver,
+                new IntentFilter(ACTION_USB_PERMISSION), ContextCompat.RECEIVER_NOT_EXPORTED);
+    }
+
+    private static UsbDevice usbDeviceExtra(Intent intent) {
+        if (Build.VERSION.SDK_INT >= 33) return intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
+        //noinspection deprecation
+        return intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+    }
+
+    private void discoverTuners() {
+        if (stopping || usbManager == null) return;
+        Map<String, UsbDevice> connected = new HashMap<>();
+        for (UsbDevice device : usbManager.getDeviceList().values()) {
+            if (device.getVendorId() == UsbTunerSource.VID && device.getProductId() == UsbTunerSource.PID) {
+                connected.put(device.getDeviceName(), device);
+            }
+        }
+
+        List<TunerNode> detached = new ArrayList<>();
+        synchronized (tunerLock) {
+            for (String name : new ArrayList<>(permissionPending)) {
+                if (!connected.containsKey(name)) permissionPending.remove(name);
+            }
+            for (String name : new ArrayList<>(permissionDenied)) {
+                if (!connected.containsKey(name)) permissionDenied.remove(name);
+            }
+            for (String name : new ArrayList<>(tuners.keySet())) {
+                TunerNode node = tuners.get(name);
+                if (!connected.containsKey(name) || (!node.initializing && !node.source.isReady())) {
+                    tuners.remove(name);
+                    detached.add(node);
+                }
+            }
+        }
+        for (TunerNode node : detached) removeTuner(node);
+
+        for (UsbDevice device : connected.values()) {
+            synchronized (tunerLock) {
+                if (tuners.containsKey(device.getDeviceName())
+                        || permissionPending.contains(device.getDeviceName())
+                        || permissionDenied.contains(device.getDeviceName())) continue;
+                if (!usbManager.hasPermission(device)) {
+                    if (!permissionPending.isEmpty()) continue;
+                    permissionPending.add(device.getDeviceName());
+                    requestUsbPermission(device);
+                    continue;
+                }
+            }
+            startTuner(device);
+        }
+        updateIdleStatus(connected.size());
+    }
+
+    private void requestUsbPermission(UsbDevice device) {
+        int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+        Intent intent = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
+        PendingIntent pending = PendingIntent.getBroadcast(this, device.getDeviceName().hashCode(),
+                intent, flags);
+        usbManager.requestPermission(device, pending);
+    }
+
+    private void startTuner(UsbDevice device) {
+        synchronized (tunerLock) {
+            if (stopping || tuners.containsKey(device.getDeviceName()) || !usbManager.hasPermission(device)) return;
+            UsbTunerSource source = new UsbTunerSource(usbManager, device);
+            source.initialFrequencyKhz = initialFrequency();
+            TunerNode node = new TunerNode(device, source);
+            tuners.put(device.getDeviceName(), node);
+            lastStatus = "Starting tuner " + device.getDeviceName() + ".";
+            tunerWorkers.execute(() -> {
+                try {
+                    synchronized (node.operationLock) {
+                        source.start(new TsSource.Listener() {
+                            @Override
+                            public void onData(byte[] buf, int off, int len) {
+                                node.demux.feed(buf, off, len);
+                            }
+
+                            @Override
+                            public void onError(String message) {
+                                node.error = message;
+                                Log.i(TAG, "tuner " + device.getDeviceName() + ": " + message);
+                            }
+
+                            @Override
+                            public void onEnd() {
+                                node.ready = false;
+                            }
+                        });
+                        node.ready = source.isReady();
+                    }
+                } catch (RuntimeException e) {
+                    node.error = "Unable to initialize USB tuner: " + e.getMessage();
+                    Log.e(TAG, node.error, e);
+                } finally {
+                    node.initializing = false;
+                }
+                synchronized (tunerLock) {
+                    if (tuners.get(device.getDeviceName()) != node) node.ready = false;
+                }
+                if (!node.ready) {
+                    synchronized (node.operationLock) {
+                        source.stop();
+                    }
+                    synchronized (tunerLock) {
+                        if (tuners.get(device.getDeviceName()) == node) tuners.remove(device.getDeviceName());
+                    }
+                    lastStatus = node.error.isEmpty() ? "Unable to initialize USB tuner." : node.error;
+                    return;
+                }
+                node.frequencyKhz = source.initialFrequencyKhz;
+                lastStatus = "Tuner available; scan channels in OpenDTV if the playlist is empty.";
+            });
+        }
+    }
+
+    private void removeTuner(TunerNode node) {
+        node.ready = false;
+        node.demux.setPacketSink(null);
+        StreamSession session;
+        synchronized (tunerLock) {
+            session = node.active;
+            node.active = null;
+        }
+        if (session != null) session.tunerLost(node);
+        tunerWorkers.execute(() -> {
+            synchronized (node.operationLock) {
+                node.source.stop();
+            }
+        });
+        lastStatus = "Tuner disconnected; waiting to reconnect.";
+    }
+
+    private void updateIdleStatus(int connectedCount) {
+        boolean pendingPermission;
+        boolean available = false;
+        synchronized (tunerLock) {
+            for (TunerNode node : tuners.values()) {
+                if (node.ready) available = true;
+            }
+            pendingPermission = !permissionPending.isEmpty();
+        }
+        if (!available) {
+            if (connectedCount == 0) lastStatus = "No tuner available. Connect a GMA Now USB dongle.";
+            else if (pendingPermission) lastStatus = "Allow USB access for the tuner in the Android permission prompt.";
+            else if (lastStatus.startsWith("No tuner") || lastStatus.startsWith("Tuner disconnected")) {
+                lastStatus = "Waiting for USB permission or tuner initialization.";
+            }
+        } else if (lastStatus.startsWith("No tuner") || lastStatus.startsWith("Tuner disconnected")
+                || lastStatus.startsWith("Waiting for USB")) {
+            lastStatus = "Tuner available.";
+        }
+        publishStatus();
+    }
+
+    private void publishStatus() {
+        int ready = 0;
+        synchronized (tunerLock) {
+            for (TunerNode node : tuners.values()) if (node.ready) ready++;
+        }
+        Intent status = new Intent(ACTION_STATUS).setPackage(getPackageName())
+                .putExtra("listening", serverListening)
+                .putExtra("message", lastStatus)
+                .putExtra("readyTuners", ready);
+        sendBroadcast(status);
+    }
+
+    private int initialFrequency() {
+        List<Channel> channels = channels();
+        return channels.isEmpty() ? 473143 : channels.get(0).frequencyKhz;
+    }
+
+    private void startHttpServer() {
+        Thread serverThread = new Thread(() -> {
+            try (ServerSocket listener = new ServerSocket(PORT, 32)) {
+                listener.setReuseAddress(true);
+                serverSocket = listener;
+                serverListening = true;
+                publishStatus();
+                while (!stopping) {
+                    Socket client = listener.accept();
+                    clients.add(client);
+                    try {
+                        clientWorkers.execute(() -> handleClient(client));
+                    } catch (RuntimeException e) {
+                        clients.remove(client);
+                        writeResponse(client, 503, "text/plain; charset=utf-8", "Server busy\n");
+                        closeQuietly(client);
+                    }
+                }
+            } catch (IOException e) {
+                if (!stopping) {
+                    lastStatus = "Server could not listen on port " + PORT + ": " + e.getMessage();
+                    serverListening = false;
+                    publishStatus();
+                    Log.e(TAG, lastStatus, e);
+                }
+            }
+        }, "OpenDTVHttpServer");
+        serverThread.setDaemon(true);
+        serverThread.start();
+    }
+
+    private void handleClient(Socket client) {
+        StreamSession session = null;
+        try {
+            client.setSoTimeout(15000);
+            BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(),
+                    StandardCharsets.UTF_8));
+            String request = reader.readLine();
+            if (request == null || request.length() > 8192) {
+                writeResponse(client, 400, "text/plain; charset=utf-8", "Bad request\n");
+                return;
+            }
+            String[] parts = request.split(" ", 3);
+            if (parts.length < 2 || !"GET".equals(parts[0])) {
+                writeResponse(client, 405, "text/plain; charset=utf-8", "GET only\n");
+                return;
+            }
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                if (line.length() > 8192) throw new IOException("HTTP header too large");
+            }
+            String path = parts[1].split("\\?", 2)[0];
+            if ("/".equals(path) || "/status".equals(path)) {
+                writeResponse(client, 200, "text/html; charset=utf-8", statusPage());
+            } else if ("/status.json".equals(path)) {
+                writeResponse(client, 200, "application/json; charset=utf-8", statusJson());
+            } else if ("/playlist.m3u".equals(path)) {
+                writeResponse(client, 200, "audio/x-mpegurl; charset=utf-8",
+                        playlist(client.getLocalAddress().getHostAddress()));
+            } else if ("/epg.xml".equals(path)) {
+                writeResponse(client, 200, "application/xml; charset=utf-8", xmltv());
+            } else if (path.startsWith("/stream/") && path.endsWith(".ts")) {
+                Channel channel = channelFromPath(path);
+                if (channel == null) {
+                    writeResponse(client, 404, "text/plain; charset=utf-8", "Unknown channel\n");
+                    return;
+                }
+                session = new StreamSession(channel);
+                sessions.add(session);
+                if (!attachSession(session)) {
+                    String message = session.status;
+                    writeResponse(client, 503, "text/html; charset=utf-8", errorPage(message));
+                    return;
+                }
+                stream(client, session);
+            } else {
+                writeResponse(client, 404, "text/plain; charset=utf-8", "Not found\n");
+            }
+        } catch (SocketException ignored) {
+        } catch (IOException e) {
+            Log.i(TAG, "HTTP client ended: " + e.getMessage());
+        } finally {
+            if (session != null) {
+                sessions.remove(session);
+                closeSession(session);
+            }
+            clients.remove(client);
+            closeQuietly(client);
+        }
+    }
+
+    private boolean attachSession(StreamSession session) {
+        TunerNode node = null;
+        synchronized (tunerLock) {
+            for (TunerNode candidate : tuners.values()) {
+                if (candidate.ready && candidate.source.isReady() && candidate.active == null) {
+                    node = candidate;
+                    candidate.active = session;
+                    session.tuner = candidate;
+                    break;
+                }
+            }
+        }
+        if (node == null) {
+            session.status = noTunerMessage();
+            return false;
+        }
+
+        TsPipe oldPipe = session.pipe;
+        node.demux.setPacketSink(null);
+        TsDemux demux = new TsDemux();
+        node.demux = demux;
+        TsPipe pipe = new TsPipe(2 * 1024 * 1024);
+        session.pipe = pipe;
+        if (oldPipe != pipe) oldPipe.close();
+
+        boolean locked;
+        synchronized (node.operationLock) {
+            if (!node.ready || !node.source.isReady()) {
+                session.status = "Tuner disconnected; waiting to reconnect.";
+                releaseNode(session, node);
+                return false;
+            }
+            SignalStatus currentSignal = node.source.getSignalStatus();
+            locked = node.frequencyKhz == session.channel.frequencyKhz
+                    && currentSignal != null && currentSignal.locked;
+            if (!locked) {
+                locked = node.source.tune(session.channel.frequencyKhz);
+                node.frequencyKhz = session.channel.frequencyKhz;
+            }
+        }
+        if (!locked) {
+            session.status = "Weak or no signal on " + safeName(session.channel.name) + ".";
+            releaseNode(session, node);
+            lastStatus = session.status;
+            return false;
+        }
+
+        ServiceInfo service = waitForService(demux, session.channel.serviceId);
+        if (service == null || !node.ready || session.tuner != node) {
+            session.status = "Weak or no signal, or channel data was not received for "
+                    + safeName(session.channel.name) + ".";
+            releaseNode(session, node);
+            lastStatus = session.status;
+            return false;
+        }
+        demux.setPacketSink(new ServiceFilter(pipe, demux.getTsId(), service));
+        session.status = "Streaming " + safeName(session.channel.name) + " through "
+                + node.device.getDeviceName() + ".";
+        lastStatus = session.status;
+        return true;
+    }
+
+    private ServiceInfo waitForService(TsDemux demux, int serviceId) {
+        long deadline = System.currentTimeMillis() + 8000;
+        while (!stopping && System.currentTimeMillis() < deadline) {
+            for (ServiceInfo service : demux.getServices()) {
+                if (service.serviceId == serviceId && service.pmtSeen && !service.streams.isEmpty()) return service;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private void stream(Socket client, StreamSession session) throws IOException {
+        OutputStream out = client.getOutputStream();
+        out.write(("HTTP/1.1 200 OK\r\n"
+                + "Content-Type: video/mp2t\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+        client.setSoTimeout(100);
+        InputStream input = client.getInputStream();
+        byte[] buffer = new byte[32 * 1024];
+        long retryAt = 0;
+        while (!stopping && !session.closed && !client.isClosed()) {
+            try {
+                if (input.read() < 0) return;
+            } catch (SocketTimeoutException ignored) {
+            }
+            TsPipe pipe = session.pipe;
+            int n;
+            try {
+                n = pipe.read(buffer, 0, buffer.length, 900);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (n > 0) {
+                out.write(buffer, 0, n);
+                out.flush();
+            } else if (session.tuner == null && System.currentTimeMillis() >= retryAt) {
+                retryAt = System.currentTimeMillis() + 1500;
+                attachSession(session);
+            }
+        }
+    }
+
+    private void releaseNode(StreamSession session, TunerNode node) {
+        node.demux.setPacketSink(null);
+        boolean anotherStreamActive = false;
+        synchronized (tunerLock) {
+            if (node.active == session) node.active = null;
+            for (TunerNode candidate : tuners.values()) {
+                if (candidate.active != null) {
+                    anotherStreamActive = true;
+                    break;
+                }
+            }
+        }
+        if (session.tuner == node) session.tuner = null;
+        if (!anotherStreamActive && lastStatus.startsWith("Streaming ")) lastStatus = "Tuner available.";
+    }
+
+    private void closeSession(StreamSession session) {
+        session.closed = true;
+        TunerNode node = session.tuner;
+        if (node != null) releaseNode(session, node);
+        session.pipe.close();
+    }
+
+    private String noTunerMessage() {
+        boolean present = false;
+        for (UsbDevice device : usbManager.getDeviceList().values()) {
+            if (device.getVendorId() == UsbTunerSource.VID && device.getProductId() == UsbTunerSource.PID) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) return "No tuner available. Connect a GMA Now USB dongle.";
+        synchronized (tunerLock) {
+            int ready = 0;
+            int busy = 0;
+            for (TunerNode node : tuners.values()) {
+                if (!node.ready) continue;
+                ready++;
+                if (node.active != null) busy++;
+            }
+            if (ready > 0 && busy == ready) return "All connected tuners are busy. Try again when a stream ends.";
+            if (!permissionPending.isEmpty()) return "Allow USB access for the tuner in the Android permission prompt.";
+        }
+        return "No tuner available. Check USB permission and reconnect the dongle.";
+    }
+
+    private Channel channelFromPath(String path) {
+        String[] parts = path.split("/");
+        if (parts.length != 4) return null;
+        try {
+            int serviceId = Integer.parseInt(parts[2]);
+            String frequencyText = parts[3].substring(0, parts[3].length() - 3);
+            int frequency = Integer.parseInt(frequencyText);
+            for (Channel channel : channels()) {
+                if (channel.serviceId == serviceId && channel.frequencyKhz == frequency) return channel;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return null;
+    }
+
+    private List<Channel> channels() {
+        String raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_CHANNELS, "");
+        List<Channel> result = new ArrayList<>();
+        for (String line : raw.split("\n")) {
+            String[] fields = line.split("\\|", -1);
+            if (fields.length < 5) continue;
+            try {
+                int frequency = Integer.parseInt(fields[0]);
+                int serviceId = Integer.parseInt(fields[1]);
+                result.add(new Channel(frequency, serviceId, fields[2], fields[3], fields[4]));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return result;
+    }
+
+    private String playlist(String host) {
+        StringBuilder out = new StringBuilder("#EXTM3U\n");
+        String address = host.contains(":") ? "[" + host + "]" : host;
+        for (Channel channel : channels()) {
+            out.append("#EXTINF:-1 tvg-id=\"").append(channel.serviceId).append('-')
+                    .append(channel.frequencyKhz).append("\" tvg-name=\"")
+                    .append(m3uAttribute(channel.name)).append("\"");
+            if (!channel.virtualNumber.isEmpty() && !"--".equals(channel.virtualNumber)) {
+                out.append(" tvg-chno=\"").append(m3uAttribute(channel.virtualNumber)).append("\"");
+            }
+            out.append(',').append(m3uText(channel.name)).append('\n')
+                    .append("http://").append(address).append(':').append(PORT)
+                    .append("/stream/").append(channel.serviceId).append('/')
+                    .append(channel.frequencyKhz).append(".ts\n");
+        }
+        return out.toString();
+    }
+
+    private String xmltv() {
+        List<Channel> channels = channels();
+        StringBuilder out = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tv>\n");
+        for (Channel channel : channels) {
+            String id = channel.key();
+            out.append("  <channel id=\"").append(xml(id)).append("\"><display-name>")
+                    .append(xml(channel.name)).append("</display-name></channel>\n");
+        }
+        Set<String> emitted = new HashSet<>();
+        String cached = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_EPG, "");
+        for (String line : cached.split("\n")) {
+            String[] fields = line.split("\\|", -1);
+            if (fields.length < 8) continue;
+            try {
+                int frequency = Integer.parseInt(fields[0]);
+                int serviceId = Integer.parseInt(fields[1]);
+                Channel channel = null;
+                for (Channel candidate : channels) {
+                    if (candidate.frequencyKhz == frequency && candidate.serviceId == serviceId) {
+                        channel = candidate;
+                        break;
+                    }
+                }
+                if (channel == null) continue;
+                EpgEvent event = new EpgEvent();
+                event.serviceId = serviceId;
+                event.eventId = Integer.parseInt(fields[2]);
+                event.startMs = Long.parseLong(fields[3]);
+                event.durationSec = Integer.parseInt(fields[4]);
+                event.runningStatus = Integer.parseInt(fields[5]);
+                event.name = new String(Base64.decode(fields[6], Base64.DEFAULT), StandardCharsets.UTF_8);
+                event.text = new String(Base64.decode(fields[7], Base64.DEFAULT), StandardCharsets.UTF_8);
+                appendProgramme(out, channel, event, emitted);
+            } catch (IllegalArgumentException e) {
+                Log.w(TAG, "Skipping malformed saved EPG row", e);
+            }
+        }
+        synchronized (tunerLock) {
+            for (TunerNode node : tuners.values()) {
+                if (!node.ready) continue;
+                for (Channel channel : channels) {
+                    if (channel.frequencyKhz != node.frequencyKhz) continue;
+                    for (EpgEvent event : node.demux.getEvents(channel.serviceId))
+                        appendProgramme(out, channel, event, emitted);
+                }
+            }
+        }
+        return out.append("</tv>\n").toString();
+    }
+
+    private static void appendProgramme(StringBuilder out, Channel channel, EpgEvent event,
+                                        Set<String> emitted) {
+        if (event.startMs < 0) return;
+        String unique = channel.key() + ":" + event.eventId + ":" + event.startMs;
+        if (!emitted.add(unique)) return;
+        out.append("  <programme start=\"").append(xmltvDate(event.startMs))
+                .append("\" stop=\"").append(xmltvDate(event.endMs()))
+                .append("\" channel=\"").append(xml(channel.key())).append("\">\n")
+                .append("    <title>").append(xml(event.name)).append("</title>\n");
+        if (!event.text.isEmpty()) out.append("    <desc>").append(xml(event.text)).append("</desc>\n");
+        out.append("  </programme>\n");
+    }
+
+    private String statusJson() {
+        int readyTuners = 0;
+        synchronized (tunerLock) {
+            for (TunerNode node : tuners.values()) if (node.ready) readyTuners++;
+        }
+        StringBuilder out = new StringBuilder("{\"port\":").append(PORT)
+                .append(",\"message\":\"").append(json(lastStatus))
+                .append("\",\"readyTuners\":").append(readyTuners).append(",\"tuners\":[");
+        boolean first = true;
+        synchronized (tunerLock) {
+            for (TunerNode node : tuners.values()) {
+                if (!first) out.append(',');
+                first = false;
+                SignalStatus signal = node.source.getSignalStatus();
+                out.append("{\"device\":\"").append(json(node.device.getDeviceName()))
+                        .append("\",\"ready\":").append(node.ready)
+                        .append(",\"locked\":").append(signal != null && signal.locked)
+                        .append(",\"busy\":").append(node.active != null)
+                        .append(",\"frequencyKhz\":").append(node.frequencyKhz).append('}');
+            }
+        }
+        return out.append("]}").toString();
+    }
+
+    private String statusPage() {
+        StringBuilder out = new StringBuilder("<!doctype html><html><head><meta charset=\"utf-8\">")
+                .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+                .append("<title>OpenDTV TV server</title><style>")
+                .append("body{font:16px sans-serif;max-width:760px;margin:2em auto;padding:0 1em;color:#202124}")
+                .append("a{color:#1769aa}li{margin:.65em 0}.status{padding:1em;background:#eef3f8;border-radius:8px}")
+                .append("</style></head><body><h1>OpenDTV TV server</h1><p class=\"status\" id=\"status\">")
+                .append(html(lastStatus)).append("</p><h2>Links</h2><ul>")
+                .append("<li><a href=\"/playlist.m3u\">Channel playlist (M3U)</a></li>")
+                .append("<li><a href=\"/epg.xml\">Program guide (XMLTV)</a></li>")
+                .append("<li><a href=\"/status.json\">Server status (JSON)</a></li></ul><h2>Channels</h2><ul>");
+        List<Channel> channels = channels();
+        if (channels.isEmpty()) out.append("<li>No scanned channels. Scan channels in OpenDTV first.</li>");
+        for (Channel channel : channels) {
+            out.append("<li><a href=\"/stream/").append(channel.serviceId).append('/')
+                    .append(channel.frequencyKhz).append(".ts\">")
+                    .append(html(channel.virtualNumber)).append(' ')
+                    .append(html(channel.name)).append("</a></li>");
+        }
+        return out.append("</ul><script>setInterval(()=>fetch('/status.json').then(r=>r.json()).then(s=>")
+                .append("document.getElementById('status').textContent=s.message+' Ready tuners: '+s.readyTuners)")
+                .append(".catch(()=>document.getElementById('status').textContent='Status refresh failed'),3000);")
+                .append("</script></body></html>").toString();
+    }
+
+    private static String errorPage(String message) {
+        return "<!doctype html><html><head><meta charset=\"utf-8\"><title>OpenDTV stream status</title>"
+                + "</head><body><h1>" + html(message) + "</h1><p>Check the tuner connection and signal, "
+                + "then try again.</p><p><a href=\"/\">Open server status</a></p></body></html>";
+    }
+
+    private void writeResponse(Socket socket, int code, String contentType, String body) {
+        try {
+            byte[] data = body.getBytes(StandardCharsets.UTF_8);
+            OutputStream out = socket.getOutputStream();
+            String reason = code == 200 ? "OK" : code == 404 ? "Not Found"
+                    : code == 405 ? "Method Not Allowed" : code == 400 ? "Bad Request" : "Service Unavailable";
+            out.write(("HTTP/1.1 " + code + " " + reason + "\r\n"
+                    + "Content-Type: " + contentType + "\r\n"
+                    + "Content-Length: " + data.length + "\r\n"
+                    + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.write(data);
+            out.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static String xmltvDate(long millis) {
+        SimpleDateFormat format = new SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US);
+        format.setTimeZone(TimeZone.getDefault());
+        return format.format(new Date(millis));
+    }
+
+    private static String m3uAttribute(String value) {
+        return m3uText(value).replace("\"", "'");
+    }
+
+    private static String m3uText(String value) {
+        return value.replace("\r", " ").replace("\n", " ");
+    }
+
+    private static String xml(String value) {
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&apos;");
+    }
+
+    private static String html(String value) {
+        return xml(value);
+    }
+
+    private static String json(String value) {
+        StringBuilder escaped = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\' || c == '"') escaped.append('\\').append(c);
+            else if (c == '\r') escaped.append("\\r");
+            else if (c == '\n') escaped.append("\\n");
+            else if (c < 0x20) escaped.append(String.format(Locale.US, "\\u%04x", (int) c));
+            else escaped.append(c);
+        }
+        return escaped.toString();
+    }
+
+    private static String safeName(String value) {
+        return value == null || value.isEmpty() ? "channel" : value;
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                "OpenDTV network server", NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription("Keeps network TV streaming available.");
+        getSystemService(NotificationManager.class).createNotificationChannel(channel);
+    }
+
+    private Notification buildNotification() {
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID) : new Notification.Builder(this);
+        return builder.setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle("OpenDTV network server")
+                .setContentText("M3U, XMLTV and live streams on port " + PORT)
+                .setOngoing(true)
+                .build();
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+        }
+    }
+}
