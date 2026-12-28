@@ -6,14 +6,14 @@ This fork uses an Android device and one or more USB tuners to provide live TV s
 
 ## Network TV Server
 
-After scanning channels, enable the server in the app. It supports automatic server startup when the app opens and serves:
+After scanning channels, enable the server in the app. The HTTP status page has a **Scan channels now** button and a daily scan schedule (local device time). Scheduled scans run only while the server is running and an idle tuner is available. The app also supports automatic server startup when opened and serves:
 
 - `http://<device-IP>:9981/` — status page, channel list, tuner availability, and signal messages
 - `http://<device-IP>:9981/playlist.m3u` — playlist for VLC and other M3U clients
 - `http://<device-IP>:9981/epg.xml` — XMLTV guide from scanned and currently received EPG data
 - `/stream/<service-id>/<frequency-khz>.ts` — live MPEG-TS over HTTP
 
-Each active stream reserves one connected tuner, so multiple simultaneous viewers require multiple dongles. The server reports when a tuner is unavailable or a channel has weak/no signal, and it retries after a USB tuner reconnects. Android requires USB permission for each tuner.
+Each active stream reserves one connected tuner, so multiple simultaneous viewers require multiple dongles. A scan takes several minutes and uses one idle tuner; other tuners can continue streaming. The server reports when a tuner is unavailable or a channel has weak/no signal, and it retries after a USB tuner reconnects. Android requires USB permission for each tuner.
 
 This is a simple HTTP/M3U/XMLTV server, **not** Tvheadend's HTSP protocol or admin interface. It has no authentication or encryption; use it only on a trusted local network. The detailed fork-specific setup and limitations are in [`opendtv/README.md`](opendtv/README.md).
 

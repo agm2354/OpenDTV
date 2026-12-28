@@ -27,6 +27,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -69,8 +70,13 @@ public final class NetworkTvServerService extends Service {
     private static final String PREFS = "opendtv_prefs";
     private static final String PREF_CHANNELS = "saved_channels";
     private static final String PREF_EPG = "saved_epg";
+    private static final String PREF_SCAN_SCHEDULE_ENABLED = "network_scan_schedule_enabled";
+    private static final String PREF_SCAN_SCHEDULE_TIME = "network_scan_schedule_time";
+    private static final String PREF_SCAN_LAST_RUN_DATE = "network_scan_last_run_date";
+    private static final int MAX_SAVED_EPG_EVENTS = 1000;
 
     private final Object tunerLock = new Object();
+    private final Object scanLock = new Object();
     private final Map<String, TunerNode> tuners = new HashMap<>();
     private final Set<String> permissionPending = new HashSet<>();
     private final Set<String> permissionDenied = new HashSet<>();
@@ -81,8 +87,12 @@ public final class NetworkTvServerService extends Service {
     private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
     private volatile boolean stopping;
     private volatile boolean serverListening;
+    private volatile boolean scanRunning;
+    private volatile boolean scanCancelRequested;
     private volatile ServerSocket serverSocket;
     private volatile String lastStatus = "Waiting for tuner.";
+    private volatile String scanStatus = "No scan has run yet.";
+    private volatile long lastScheduleCheckAt;
     private UsbManager usbManager;
     private BroadcastReceiver usbReceiver;
     private BroadcastReceiver permissionReceiver;
@@ -114,6 +124,7 @@ public final class NetworkTvServerService extends Service {
         volatile TsDemux demux = new TsDemux();
         volatile boolean initializing = true;
         volatile boolean ready;
+        volatile boolean scanning;
         volatile int frequencyKhz = -1;
         volatile String error = "";
         volatile StreamSession active;
@@ -154,8 +165,9 @@ public final class NetworkTvServerService extends Service {
         monitor.scheduleWithFixedDelay(() -> {
             try {
                 discoverTuners();
+                checkScheduledScan();
             } catch (RuntimeException e) {
-                lastStatus = "Tuner discovery failed: " + e.getMessage();
+                lastStatus = "Server monitor failed: " + e.getMessage();
                 Log.e(TAG, lastStatus, e);
                 publishStatus();
             }
@@ -177,6 +189,7 @@ public final class NetworkTvServerService extends Service {
     @Override
     public void onDestroy() {
         stopping = true;
+        scanCancelRequested = true;
         serverListening = false;
         lastStatus = "Server is stopped.";
         publishStatus();
@@ -462,16 +475,71 @@ public final class NetworkTvServerService extends Service {
                 return;
             }
             String[] parts = request.split(" ", 3);
-            if (parts.length < 2 || !"GET".equals(parts[0])) {
-                writeResponse(client, 405, "text/plain; charset=utf-8", "GET only\n");
+            if (parts.length < 2) {
+                writeResponse(client, 400, "text/plain; charset=utf-8", "Bad request\n");
                 return;
             }
+            String method = parts[0];
+            int contentLength = 0;
             String line;
             while ((line = reader.readLine()) != null && !line.isEmpty()) {
                 if (line.length() > 8192) throw new IOException("HTTP header too large");
+                if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                    try {
+                        contentLength = Integer.parseInt(line.substring(15).trim());
+                    } catch (NumberFormatException e) {
+                        writeResponse(client, 400, "text/plain; charset=utf-8", "Bad content length\n");
+                        return;
+                    }
+                }
+            }
+            if (contentLength < 0 || contentLength > 4096) {
+                writeResponse(client, 400, "text/plain; charset=utf-8", "Request body too large\n");
+                return;
             }
             String path = parts[1].split("\\?", 2)[0];
-            if ("/".equals(path) || "/status".equals(path)) {
+            if ("POST".equals(method)) {
+                char[] body = new char[contentLength];
+                int received = 0;
+                while (received < contentLength) {
+                    int count = reader.read(body, received, contentLength - received);
+                    if (count < 0) throw new IOException("Incomplete request body");
+                    received += count;
+                }
+                Map<String, String> form;
+                try {
+                    form = parseForm(new String(body));
+                } catch (IOException e) {
+                    writeResponse(client, 400, "text/plain; charset=utf-8", "Malformed form data\n");
+                    return;
+                }
+                if ("/scan".equals(path)) {
+                    if (startChannelScan(false)) {
+                        writeResponse(client, 202, "text/plain; charset=utf-8", "Full channel scan started.\n");
+                    } else {
+                        writeResponse(client, 409, "text/plain; charset=utf-8", scanStatus + "\n");
+                    }
+                } else if ("/schedule".equals(path)) {
+                    String time = form.get("time");
+                    if (!validScanTime(time)) {
+                        writeResponse(client, 400, "text/plain; charset=utf-8", "Choose a valid daily scan time.\n");
+                    } else {
+                        boolean enabled = "1".equals(form.get("enabled")) || "on".equals(form.get("enabled"));
+                        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                                .putBoolean(PREF_SCAN_SCHEDULE_ENABLED, enabled)
+                                .putString(PREF_SCAN_SCHEDULE_TIME, time)
+                                .apply();
+                        scanStatus = enabled ? "Daily scan scheduled for " + time + "."
+                                : "Daily scan schedule disabled.";
+                        publishStatus();
+                        writeResponse(client, 200, "text/plain; charset=utf-8", scanStatus + "\n");
+                    }
+                } else {
+                    writeResponse(client, 404, "text/plain; charset=utf-8", "Not found\n");
+                }
+            } else if (!"GET".equals(method)) {
+                writeResponse(client, 405, "text/plain; charset=utf-8", "GET only\n");
+            } else if ("/".equals(path) || "/status".equals(path)) {
                 writeResponse(client, 200, "text/html; charset=utf-8", statusPage());
             } else if ("/status.json".equals(path)) {
                 writeResponse(client, 200, "application/json; charset=utf-8", statusJson());
@@ -510,11 +578,220 @@ public final class NetworkTvServerService extends Service {
         }
     }
 
+    private static Map<String, String> parseForm(String body) throws IOException {
+        Map<String, String> values = new HashMap<>();
+        if (body.isEmpty()) return values;
+        try {
+            for (String pair : body.split("&")) {
+                String[] parts = pair.split("=", 2);
+                String key = URLDecoder.decode(parts[0], StandardCharsets.UTF_8.name());
+                String value = parts.length == 2
+                        ? URLDecoder.decode(parts[1], StandardCharsets.UTF_8.name()) : "";
+                values.put(key, value);
+            }
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Malformed form data", e);
+        }
+        return values;
+    }
+
+    private static boolean validScanTime(String value) {
+        if (value == null || !value.matches("[0-9]{2}:[0-9]{2}")) return false;
+        int hour = Integer.parseInt(value.substring(0, 2));
+        int minute = Integer.parseInt(value.substring(3, 5));
+        return hour < 24 && minute < 60;
+    }
+
+    private void checkScheduledScan() {
+        long now = System.currentTimeMillis();
+        if (now - lastScheduleCheckAt < 30_000) return;
+        lastScheduleCheckAt = now;
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(PREF_SCAN_SCHEDULE_ENABLED, false)) return;
+        String time = prefs.getString(PREF_SCAN_SCHEDULE_TIME, "03:00");
+        if (!validScanTime(time)) return;
+        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyyMMdd", Locale.US);
+        SimpleDateFormat timeFormat = new SimpleDateFormat("HH:mm", Locale.US);
+        Date current = new Date(now);
+        String today = dateFormat.format(current);
+        if (timeFormat.format(current).compareTo(time) < 0
+                || today.equals(prefs.getString(PREF_SCAN_LAST_RUN_DATE, ""))) return;
+        if (startChannelScan(true)) {
+            prefs.edit().putString(PREF_SCAN_LAST_RUN_DATE, today).apply();
+        }
+    }
+
+    private boolean startChannelScan(boolean scheduled) {
+        TunerNode selected = null;
+        synchronized (scanLock) {
+            if (scanRunning) {
+                scanStatus = "A channel scan is already running.";
+                return false;
+            }
+            synchronized (tunerLock) {
+                for (TunerNode node : tuners.values()) {
+                    if (node.ready && node.source.isReady() && node.active == null && !node.scanning) {
+                        selected = node;
+                        node.scanning = true;
+                        break;
+                    }
+                }
+            }
+            if (selected == null) {
+                scanStatus = noTunerMessage();
+                publishStatus();
+                return false;
+            }
+            scanRunning = true;
+            scanCancelRequested = false;
+            scanStatus = scheduled ? "Scheduled full channel scan starting."
+                    : "Full channel scan starting.";
+        }
+        TunerNode tuner = selected;
+        try {
+            tunerWorkers.execute(() -> runChannelScan(tuner));
+        } catch (RuntimeException e) {
+            tuner.scanning = false;
+            scanRunning = false;
+            scanStatus = "Could not start channel scan: " + e.getMessage();
+            Log.e(TAG, scanStatus, e);
+            publishStatus();
+            return false;
+        }
+        publishStatus();
+        return true;
+    }
+
+    private void runChannelScan(TunerNode node) {
+        List<Channel> found = new ArrayList<>();
+        List<String> epgRows = new ArrayList<>();
+        Set<String> channelKeys = new HashSet<>();
+        Set<String> eventKeys = new HashSet<>();
+        boolean completed = false;
+        try {
+            node.demux.setPacketSink(null);
+            int total = ((695143 - 473143) / 6000) + 1;
+            for (int index = 0, frequency = 473143;
+                 index < total && !stopping && !scanCancelRequested && node.ready && node.source.isReady();
+                 index++, frequency += 6000) {
+                TsDemux demux = new TsDemux();
+                node.demux = demux;
+                scanStatus = "Scanning UHF " + (14 + index) + " ("
+                        + String.format(Locale.US, "%.3f", frequency / 1000.0)
+                        + " MHz); found " + found.size() + " channel(s).";
+                boolean locked;
+                synchronized (node.operationLock) {
+                    locked = node.ready && node.source.isReady() && node.source.scanTune(frequency);
+                }
+                node.frequencyKhz = frequency;
+                if (!locked) continue;
+
+                long deadline = System.currentTimeMillis() + 10_000;
+                long firstServiceAt = 0;
+                List<ServiceInfo> services = Collections.emptyList();
+                while (!stopping && !scanCancelRequested && node.ready && node.source.isReady()
+                        && System.currentTimeMillis() < deadline) {
+                    services = scanServices(demux);
+                    long currentTime = System.currentTimeMillis();
+                    if (!services.isEmpty() && firstServiceAt == 0) firstServiceAt = currentTime;
+                    if (firstServiceAt != 0 && allScanServicesNamed(services)
+                            && currentTime - firstServiceAt >= 1500) break;
+                    try {
+                        Thread.sleep(250);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        scanCancelRequested = true;
+                        break;
+                    }
+                }
+                services = scanServices(demux);
+                for (ServiceInfo service : services) {
+                    String channelKey = frequency + "|" + service.serviceId;
+                    if (channelKeys.add(channelKey)) {
+                        found.add(new Channel(frequency, service.serviceId,
+                                safeChannelField(service.name), safeChannelField(service.provider),
+                                safeChannelField(service.virtualNumber)));
+                    }
+                    for (EpgEvent event : demux.getEvents(service.serviceId)) {
+                        if (epgRows.size() >= MAX_SAVED_EPG_EVENTS) break;
+                        String eventKey = channelKey + "|" + event.eventId + "|" + event.startMs;
+                        if (!eventKeys.add(eventKey)) continue;
+                        String name = Base64.encodeToString(trim(event.name, 256)
+                                .getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                        String text = Base64.encodeToString(trim(event.text, 512)
+                                .getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                        epgRows.add(frequency + "|" + service.serviceId + "|" + event.eventId + "|"
+                                + event.startMs + "|" + event.durationSec + "|" + event.runningStatus
+                                + "|" + name + "|" + text);
+                    }
+                }
+            }
+            completed = !stopping && !scanCancelRequested && node.ready && node.source.isReady();
+            if (completed && !found.isEmpty()) {
+                StringBuilder channelsData = new StringBuilder();
+                for (Channel channel : found) {
+                    channelsData.append(channel.frequencyKhz).append('|').append(channel.serviceId).append('|')
+                            .append(channel.name).append('|').append(channel.provider).append('|')
+                            .append(channel.virtualNumber).append('\n');
+                }
+                StringBuilder epgData = new StringBuilder();
+                for (String row : epgRows) epgData.append(row).append('\n');
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(PREF_CHANNELS, channelsData.toString())
+                        .putString(PREF_EPG, epgData.toString())
+                        .apply();
+            }
+            String result = scanCancelRequested ? "Scan stopped. "
+                    : !node.ready ? "Scan interrupted: tuner disconnected. "
+                    : completed ? "Scan finished. " : "Scan interrupted. ";
+            scanStatus = result
+                    + "Found " + found.size() + " channel(s)"
+                    + (completed && !found.isEmpty() ? "." : "; existing channel list was kept.")
+                    + (!completed && !found.isEmpty() ? " Partial results were not saved." : "");
+        } catch (RuntimeException e) {
+            scanStatus = "Channel scan failed: " + e.getMessage();
+            Log.e(TAG, scanStatus, e);
+        } finally {
+            node.scanning = false;
+            synchronized (scanLock) {
+                scanRunning = false;
+            }
+            publishStatus();
+        }
+    }
+
+    private static List<ServiceInfo> scanServices(TsDemux demux) {
+        List<ServiceInfo> services = new ArrayList<>();
+        for (ServiceInfo service : demux.getServices()) {
+            if (service.pmtSeen && !service.streams.isEmpty() && service.hasVideo()) services.add(service);
+        }
+        return services;
+    }
+
+    private static boolean allScanServicesNamed(List<ServiceInfo> services) {
+        if (services.isEmpty()) return false;
+        for (ServiceInfo service : services) {
+            if (service.name.isEmpty() || "--".equals(service.virtualNumber)) return false;
+        }
+        return true;
+    }
+
+    private static String safeChannelField(String value) {
+        if (value == null) return "";
+        return value.replace("|", " ").replace("\r", " ").replace("\n", " ");
+    }
+
+    private static String trim(String value, int maxLength) {
+        if (value == null) return "";
+        return value.length() <= maxLength ? value : value.substring(0, maxLength);
+    }
+
     private boolean attachSession(StreamSession session) {
         TunerNode node = null;
         synchronized (tunerLock) {
             for (TunerNode candidate : tuners.values()) {
-                if (candidate.ready && candidate.source.isReady() && candidate.active == null) {
+                if (candidate.ready && candidate.source.isReady() && candidate.active == null
+                        && !candidate.scanning) {
                     node = candidate;
                     candidate.active = session;
                     session.tuner = candidate;
@@ -657,12 +934,15 @@ public final class NetworkTvServerService extends Service {
         synchronized (tunerLock) {
             int ready = 0;
             int busy = 0;
+            int scanning = 0;
             for (TunerNode node : tuners.values()) {
                 if (!node.ready) continue;
                 ready++;
                 if (node.active != null) busy++;
+                if (node.scanning) scanning++;
             }
             if (ready > 0 && busy == ready) return "All connected tuners are busy. Try again when a stream ends.";
+            if (ready > 0 && busy + scanning == ready) return "All connected tuners are busy with streams or a scan.";
             if (!permissionPending.isEmpty()) return "Allow USB access for the tuner in the Android permission prompt.";
         }
         return "No tuner available. Check USB permission and reconnect the dongle.";
@@ -785,9 +1065,17 @@ public final class NetworkTvServerService extends Service {
         synchronized (tunerLock) {
             for (TunerNode node : tuners.values()) if (node.ready) readyTuners++;
         }
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean scheduleEnabled = prefs.getBoolean(PREF_SCAN_SCHEDULE_ENABLED, false);
+        String scheduleTime = prefs.getString(PREF_SCAN_SCHEDULE_TIME, "03:00");
         StringBuilder out = new StringBuilder("{\"port\":").append(PORT)
                 .append(",\"message\":\"").append(json(lastStatus))
-                .append("\",\"readyTuners\":").append(readyTuners).append(",\"tuners\":[");
+                .append("\",\"readyTuners\":").append(readyTuners)
+                .append(",\"scanRunning\":").append(scanRunning)
+                .append(",\"scanStatus\":\"").append(json(scanStatus))
+                .append("\",\"scanScheduleEnabled\":").append(scheduleEnabled)
+                .append(",\"scanScheduleTime\":\"").append(json(scheduleTime))
+                .append("\",\"tuners\":[");
         boolean first = true;
         synchronized (tunerLock) {
             for (TunerNode node : tuners.values()) {
@@ -798,6 +1086,7 @@ public final class NetworkTvServerService extends Service {
                         .append("\",\"ready\":").append(node.ready)
                         .append(",\"locked\":").append(signal != null && signal.locked)
                         .append(",\"busy\":").append(node.active != null)
+                        .append(",\"scanning\":").append(node.scanning)
                         .append(",\"frequencyKhz\":").append(node.frequencyKhz).append('}');
             }
         }
@@ -805,16 +1094,35 @@ public final class NetworkTvServerService extends Service {
     }
 
     private String statusPage() {
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean scheduleEnabled = prefs.getBoolean(PREF_SCAN_SCHEDULE_ENABLED, false);
+        String scheduleTime = prefs.getString(PREF_SCAN_SCHEDULE_TIME, "03:00");
         StringBuilder out = new StringBuilder("<!doctype html><html><head><meta charset=\"utf-8\">")
                 .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
                 .append("<title>OpenDTV TV server</title><style>")
                 .append("body{font:16px sans-serif;max-width:760px;margin:2em auto;padding:0 1em;color:#202124}")
                 .append("a{color:#1769aa}li{margin:.65em 0}.status{padding:1em;background:#eef3f8;border-radius:8px}")
+                .append("button,input{font:inherit;padding:.45em;margin:.3em 0}.scanbox{padding:1em;border:1px solid #ccd3da;border-radius:8px;margin:1em 0}")
                 .append("</style></head><body><h1>OpenDTV TV server</h1><p class=\"status\" id=\"status\">")
                 .append(html(lastStatus)).append("</p><h2>Links</h2><ul>")
                 .append("<li><a href=\"/playlist.m3u\">Channel playlist (M3U)</a></li>")
                 .append("<li><a href=\"/epg.xml\">Program guide (XMLTV)</a></li>")
-                .append("<li><a href=\"/status.json\">Server status (JSON)</a></li></ul><h2>Channels</h2><ul>");
+                .append("<li><a href=\"/status.json\">Server status (JSON)</a></li></ul>")
+                .append("<h2>Channel scanning</h2><div class=\"scanbox\"><p id=\"scan-status\">")
+                .append(html(scanStatus)).append("</p><form id=\"scan-form\">")
+                .append("<button id=\"scan-button\" type=\"submit\"")
+                .append(scanRunning ? " disabled" : "").append(">Scan channels now</button></form>")
+                .append("<form id=\"schedule-form\"><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"")
+                .append(scheduleEnabled ? " checked" : "").append("> Enable daily full scan</label><br>")
+                .append("<label>Local scan time: <input type=\"time\" name=\"time\" value=\"")
+                .append(html(validScanTime(scheduleTime) ? scheduleTime : "03:00"))
+                .append("\" required></label><br><button type=\"submit\">Save scan schedule</button></form>")
+                .append("<p id=\"schedule-status\">")
+                .append(scheduleEnabled ? "Daily scan enabled at " + html(scheduleTime) + "."
+                        : "Daily scan is disabled.")
+                .append(" Scheduled scans require the server to stay running and an idle tuner.</p>")
+                .append("<p>A full-band scan takes several minutes and uses one idle tuner; active streams on other tuners continue.</p>")
+                .append("<p id=\"scan-feedback\" role=\"status\"></p></div><h2>Channels</h2><ul>");
         List<Channel> channels = channels();
         if (channels.isEmpty()) out.append("<li>No scanned channels. Scan channels in OpenDTV first.</li>");
         for (Channel channel : channels) {
@@ -823,9 +1131,27 @@ public final class NetworkTvServerService extends Service {
                     .append(html(channel.virtualNumber)).append(' ')
                     .append(html(channel.name)).append("</a></li>");
         }
-        return out.append("</ul><script>setInterval(()=>fetch('/status.json').then(r=>r.json()).then(s=>")
-                .append("document.getElementById('status').textContent=s.message+' Ready tuners: '+s.readyTuners)")
-                .append(".catch(()=>document.getElementById('status').textContent='Status refresh failed'),3000);")
+        return out.append("</ul><script>")
+                .append("let wasScanning=").append(scanRunning).append(";")
+                .append("const scanForm=document.getElementById('scan-form');")
+                .append("scanForm.addEventListener('submit',async e=>{e.preventDefault();")
+                .append("const f=document.getElementById('scan-feedback');f.textContent='Starting scan...';try{")
+                .append("const r=await fetch('/scan',{method:'POST'});f.textContent=await r.text();refreshStatus();")
+                .append("}catch(error){f.textContent='Scan request failed: '+error;}});")
+                .append("document.getElementById('schedule-form').addEventListener('submit',async e=>{e.preventDefault();")
+                .append("const f=document.getElementById('scan-feedback');const body=new URLSearchParams(new FormData(e.target));try{")
+                .append("const r=await fetch('/schedule',{method:'POST',body});f.textContent=await r.text();refreshStatus();")
+                .append("}catch(error){f.textContent='Schedule request failed: '+error;}});")
+                .append("async function refreshStatus(){try{const s=await fetch('/status.json').then(r=>r.json());")
+                .append("if(wasScanning&&!s.scanRunning){location.reload();return;}wasScanning=s.scanRunning;")
+                .append("document.getElementById('status').textContent=s.message+' Ready tuners: '+s.readyTuners;")
+                .append("document.getElementById('scan-status').textContent=s.scanStatus;")
+                .append("document.getElementById('scan-button').disabled=s.scanRunning;")
+                .append("document.getElementById('schedule-status').textContent=s.scanScheduleEnabled?")
+                .append("'Daily scan enabled at '+s.scanScheduleTime+'. Keep the server running and leave an idle tuner available.'")
+                .append(":'Daily scan is disabled. Scheduled scans require the server to stay running and an idle tuner.';")
+                .append("}catch(e){document.getElementById('status').textContent='Status refresh failed';}}")
+                .append("refreshStatus();setInterval(refreshStatus,3000);")
                 .append("</script></body></html>").toString();
     }
 
@@ -839,8 +1165,9 @@ public final class NetworkTvServerService extends Service {
         try {
             byte[] data = body.getBytes(StandardCharsets.UTF_8);
             OutputStream out = socket.getOutputStream();
-            String reason = code == 200 ? "OK" : code == 404 ? "Not Found"
-                    : code == 405 ? "Method Not Allowed" : code == 400 ? "Bad Request" : "Service Unavailable";
+            String reason = code == 200 ? "OK" : code == 202 ? "Accepted" : code == 400 ? "Bad Request"
+                    : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
+                    : code == 409 ? "Conflict" : code == 503 ? "Service Unavailable" : "Error";
             out.write(("HTTP/1.1 " + code + " " + reason + "\r\n"
                     + "Content-Type: " + contentType + "\r\n"
                     + "Content-Length: " + data.length + "\r\n"

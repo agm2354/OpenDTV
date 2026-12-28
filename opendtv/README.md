@@ -5,14 +5,14 @@ available separately and does not show or start the local video player.
 
 ## Network TV server
 
-Enable the server from the launcher or turn on **Start server automatically when OpenDTV opens**. It provides:
+Enable the server from the launcher or turn on **Start server automatically when OpenDTV opens**. The status page includes a manual **Scan channels now** action and a daily schedule using the device's local time. Scheduled scans run only while the server is running and an idle tuner is available. The server provides:
 
 - `http://<device-IP>:9981/` — status page, channel list, tuner availability, and signal errors
 - `http://<device-IP>:9981/playlist.m3u` — scanned channels for VLC and other M3U clients
 - `http://<device-IP>:9981/epg.xml` — XMLTV guide from the latest scan, refreshed with events currently being received
 - `/stream/<service-id>/<frequency-khz>.ts` — MPEG transport stream for each channel
 
-Run a channel scan before connecting a client. Each simultaneous stream reserves one GMA Now/PT275 tuner, so
+Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. Each simultaneous stream reserves one GMA Now/PT275 tuner, so
 multiple viewers need multiple attached tuners. An active stream waits for a tuner to reconnect after USB removal.
 When no tuner is attached, the status page says so; a weak/no-signal tune is reported rather than silently treated
 as a working stream. Android still requires the USB permission prompt for each dongle.
