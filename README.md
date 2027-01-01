@@ -6,7 +6,7 @@ This fork uses an Android device and one or more USB tuners to provide live TV s
 
 ## Network TV Server
 
-After scanning channels, enable the server in the app. The HTTP status page has a **Scan channels now** button and a daily scan schedule (local device time). Scheduled scans run only while the server is running and an idle tuner is available. The app also supports automatic server startup when opened and serves:
+After scanning channels, enable the server in the app. The web dashboard shows tuner health, active streams, saved channels, scan progress, and a searchable channel list. It has a **Scan channels now** button and recurring full scans scheduled weekly (choose a weekday) or monthly (choose a day) at local device time. If a selected monthly date does not exist, the scan runs on that month's last day. Scheduled scans run only while the server is running and an idle tuner is available. The app also supports automatic server startup when opened and serves:
 
 - `http://<device-IP>:9981/` — status page, channel list, tuner availability, and signal messages
 - `http://<device-IP>:9981/playlist.m3u` — playlist for VLC and other M3U clients
@@ -43,7 +43,7 @@ Your Android device must support **USB Host (OTG)**.
 
 ---
 
-## Features
+## Inherited upstream features (not exposed in this server fork)
 
 ### Viewing
 - Live ISDB-T TV playback (ExoPlayer / Media3) with fast channel start
@@ -117,11 +117,11 @@ OpenDTV detects emergency signalling in the broadcast and warns you on screen an
 5. Start the server from the launcher. Optionally enable **Start server automatically when OpenDTV opens**.
 6. On another device on the same trusted network, open the status page at the address shown in the app, or add its M3U playlist to a TV client.
 
-Each concurrent stream needs a separate tuner. EPG times are based on broadcast data; rescan channels periodically to refresh the saved guide.
+Viewers on different channels on the same multiplex can share one tuner. Each distinct frequency needs its own tuner. EPG times are based on broadcast data; rescan channels periodically to refresh the saved guide.
 
 ---
 
-## Controls
+## Upstream app controls (not used by the server interface)
 
 Data broadcast controls (landscape):
 
@@ -141,30 +141,28 @@ In portrait, use the floating remote button (bottom right) to open the on-screen
 
 ## Building from Source
 
-Open the project in Android Studio and let Gradle sync, then run on a device with USB host support.
+Open `opendtv/` in Android Studio and let Gradle sync, then run on a device with USB host support. The GitHub Actions workflow builds a debug APK on pushes to `main` or manual dispatch.
 
-The pure Java transport stream and EWBS logic can be tested without Android:
+Pure Java transport-stream, multiplex routing, and scan-schedule tests can run without Android:
 
 ```
-javac -encoding UTF-8 -d out <pure-java files in app/src/main/java/ph/opendtv/ts> tools/EwbsSelfTest.java
-java -Dfile.encoding=UTF-8 -cp out EwbsSelfTest
+cd opendtv
+javac -d out app/src/main/java/ph/opendtv/server/ScanSchedule.java tools/ScanScheduleSelfTest.java
+java -cp out ScanScheduleSelfTest
 ```
 
-See `tools/TsSelfTest.java` for the transport stream parser test.
+See `opendtv/README.md` for the transport-stream and multiplex-router test commands.
 
 ---
 
 ## Project Structure
 
 ```
-ph.opendtv          MainActivity, AnalyzerActivity, UsbProbeActivity
-ph.opendtv.ts       Pure Java: TS demux, section assembler, service filter, carousel decoder, EWBS codes and models
-ph.opendtv.source   Tuner and TS sources: UsbTunerSource, It9175Tuner, It9308TunerSource, FileTsSource
-ph.opendtv.it9308   IT9308 (ABS-CBN TV Plus GO) device driver layer
-ph.opendtv.player   TsPipeDataSource (Media3), audio renderers
-ph.opendtv.bml      BML data broadcast controller, remote panel, sound player
-ph.opendtv.tv       Live Channels TV input, session, hub, setup/scan
-ph.opendtv.ui       Adapters, caption views, EWBS banner / settings / tone, logos
+ph.opendtv.server   HTTP server, tuner discovery, multiplex sharing, M3U/XMLTV, scan schedule, dashboard
+ph.opendtv          Server launcher and channel-scan utility
+ph.opendtv.source   Tuner and transport-stream sources
+ph.opendtv.ts       Transport-stream demux, service filters, EPG and models
+tools               Host-runnable transport-stream, router, and schedule tests
 ```
 
 ---
@@ -174,10 +172,9 @@ ph.opendtv.ui       Adapters, caption views, EWBS banner / settings / tone, logo
 - **No descrambling.** No B-CAS code is included or planned, so encrypted services will not play.
 - Virtual channel numbers come from the NIT `remote_control_key_id`. This is a heuristic and may need adjusting for the local channel plan.
 - Broadcast times are shown as received. ARIB specifies JST (UTC+9), but local broadcasters may differ.
-- MPEG-2 playback with hardware decoding depends on your device having an MPEG-2 decoder. Otherwise the FFmpeg fallback is used.
 - Not ported from the vendor library: ALPU authentication, crystal indexes other than 0/1, and EEPROM-configured variants.
 - Tuner support has been confirmed on a real PT275. The IT9308 and other listed dongles may behave differently.
-- EWBS area lists are region / state / department / prefecture level only (no province or city level), and the alert tone is an audible alarm, not a decoded FSK signal. The device does not auto-wake from standby.
+- The web server does not implement Tvheadend's HTSP protocol, recording, authentication, or encryption. Use it only on a trusted local network.
 
 ---
 

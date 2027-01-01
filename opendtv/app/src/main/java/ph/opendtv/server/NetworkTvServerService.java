@@ -31,6 +31,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -73,6 +74,9 @@ public final class NetworkTvServerService extends Service {
     private static final String PREF_EPG = "saved_epg";
     private static final String PREF_SCAN_SCHEDULE_ENABLED = "network_scan_schedule_enabled";
     private static final String PREF_SCAN_SCHEDULE_TIME = "network_scan_schedule_time";
+    private static final String PREF_SCAN_SCHEDULE_FREQUENCY = "network_scan_schedule_frequency";
+    private static final String PREF_SCAN_SCHEDULE_WEEKDAY = "network_scan_schedule_weekday";
+    private static final String PREF_SCAN_SCHEDULE_MONTHDAY = "network_scan_schedule_monthday";
     private static final String PREF_SCAN_LAST_RUN_DATE = "network_scan_last_run_date";
     private static final int MAX_SAVED_EPG_EVENTS = 1000;
 
@@ -528,16 +532,25 @@ public final class NetworkTvServerService extends Service {
                     }
                 } else if ("/schedule".equals(path)) {
                     String time = form.get("time");
-                    if (!validScanTime(time)) {
-                        writeResponse(client, 400, "text/plain; charset=utf-8", "Choose a valid daily scan time.\n");
+                    String frequency = form.get("frequency");
+                    int weekday = parseInteger(form.get("weekday"));
+                    int monthday = parseInteger(form.get("monthday"));
+                    if (!validScanTime(time) || !("weekly".equals(frequency) || "monthly".equals(frequency))
+                            || weekday < 1 || weekday > 7 || monthday < 1 || monthday > 31) {
+                        writeResponse(client, 400, "text/plain; charset=utf-8",
+                                "Choose a valid weekly or monthly scan schedule.\n");
                     } else {
                         boolean enabled = "1".equals(form.get("enabled")) || "on".equals(form.get("enabled"));
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                                 .putBoolean(PREF_SCAN_SCHEDULE_ENABLED, enabled)
                                 .putString(PREF_SCAN_SCHEDULE_TIME, time)
+                                .putString(PREF_SCAN_SCHEDULE_FREQUENCY, frequency)
+                                .putInt(PREF_SCAN_SCHEDULE_WEEKDAY, weekday)
+                                .putInt(PREF_SCAN_SCHEDULE_MONTHDAY, monthday)
                                 .apply();
-                        scanStatus = enabled ? "Daily scan scheduled for " + time + "."
-                                : "Daily scan schedule disabled.";
+                        scanStatus = enabled ? "Scan scheduled: "
+                                + scheduleDescription(frequency, time, weekday, monthday) + "."
+                                : "Recurring scan schedule disabled.";
                         publishStatus();
                         writeResponse(client, 200, "text/plain; charset=utf-8", scanStatus + "\n");
                     }
@@ -609,6 +622,23 @@ public final class NetworkTvServerService extends Service {
         return hour < 24 && minute < 60;
     }
 
+    private static int parseInteger(String value) {
+        if (value == null) return -1;
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static String scheduleDescription(String frequency, String time, int weekday, int monthday) {
+        if ("monthly".equals(frequency)) {
+            return "monthly on day " + monthday + " at " + time;
+        }
+        String[] weekdays = {"", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+        return "weekly on " + weekdays[weekday] + " at " + time;
+    }
+
     private void checkScheduledScan() {
         long now = System.currentTimeMillis();
         if (now - lastScheduleCheckAt < 30_000) return;
@@ -617,14 +647,15 @@ public final class NetworkTvServerService extends Service {
         if (!prefs.getBoolean(PREF_SCAN_SCHEDULE_ENABLED, false)) return;
         String time = prefs.getString(PREF_SCAN_SCHEDULE_TIME, "03:00");
         if (!validScanTime(time)) return;
-        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyyMMdd", Locale.US);
-        SimpleDateFormat timeFormat = new SimpleDateFormat("HH:mm", Locale.US);
-        Date current = new Date(now);
-        String today = dateFormat.format(current);
-        if (timeFormat.format(current).compareTo(time) < 0
-                || today.equals(prefs.getString(PREF_SCAN_LAST_RUN_DATE, ""))) return;
+        String frequency = prefs.getString(PREF_SCAN_SCHEDULE_FREQUENCY, "weekly");
+        int weekday = prefs.getInt(PREF_SCAN_SCHEDULE_WEEKDAY, 1);
+        int monthday = prefs.getInt(PREF_SCAN_SCHEDULE_MONTHDAY, 1);
+        if (!"weekly".equals(frequency) && !"monthly".equals(frequency)) frequency = "weekly";
+        Calendar scheduled = Calendar.getInstance();
+        String lastRunDate = prefs.getString(PREF_SCAN_LAST_RUN_DATE, "");
+        if (!ScanSchedule.isDue(scheduled, frequency, time, weekday, monthday, lastRunDate)) return;
         if (startChannelScan(true)) {
-            prefs.edit().putString(PREF_SCAN_LAST_RUN_DATE, today).apply();
+            prefs.edit().putString(PREF_SCAN_LAST_RUN_DATE, ScanSchedule.dateKey(scheduled)).apply();
         }
     }
 
@@ -1125,13 +1156,26 @@ public final class NetworkTvServerService extends Service {
         android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         boolean scheduleEnabled = prefs.getBoolean(PREF_SCAN_SCHEDULE_ENABLED, false);
         String scheduleTime = prefs.getString(PREF_SCAN_SCHEDULE_TIME, "03:00");
+        String scheduleFrequency = prefs.getString(PREF_SCAN_SCHEDULE_FREQUENCY, "weekly");
+        int scheduleWeekday = prefs.getInt(PREF_SCAN_SCHEDULE_WEEKDAY, 1);
+        int scheduleMonthday = prefs.getInt(PREF_SCAN_SCHEDULE_MONTHDAY, 1);
+        if (!"monthly".equals(scheduleFrequency)) scheduleFrequency = "weekly";
+        if (scheduleWeekday < 1 || scheduleWeekday > 7) scheduleWeekday = 1;
+        if (scheduleMonthday < 1 || scheduleMonthday > 31) scheduleMonthday = 1;
         StringBuilder out = new StringBuilder("{\"port\":").append(PORT)
                 .append(",\"message\":\"").append(json(lastStatus))
                 .append("\",\"readyTuners\":").append(readyTuners)
+                .append(",\"channelCount\":").append(channels().size())
+                .append(",\"activeStreams\":").append(sessions.size())
                 .append(",\"scanRunning\":").append(scanRunning)
                 .append(",\"scanStatus\":\"").append(json(scanStatus))
                 .append("\",\"scanScheduleEnabled\":").append(scheduleEnabled)
                 .append(",\"scanScheduleTime\":\"").append(json(scheduleTime))
+                .append("\",\"scanScheduleFrequency\":\"").append(json(scheduleFrequency))
+                .append("\",\"scanScheduleWeekday\":").append(scheduleWeekday)
+                .append(",\"scanScheduleMonthday\":").append(scheduleMonthday)
+                .append(",\"scanLastRunDate\":\"")
+                .append(json(prefs.getString(PREF_SCAN_LAST_RUN_DATE, "")))
                 .append("\",\"tuners\":[");
         boolean first = true;
         synchronized (tunerLock) {
@@ -1155,14 +1199,28 @@ public final class NetworkTvServerService extends Service {
         android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         boolean scheduleEnabled = prefs.getBoolean(PREF_SCAN_SCHEDULE_ENABLED, false);
         String scheduleTime = prefs.getString(PREF_SCAN_SCHEDULE_TIME, "03:00");
+        String scheduleFrequency = prefs.getString(PREF_SCAN_SCHEDULE_FREQUENCY, "weekly");
+        if (!"monthly".equals(scheduleFrequency)) scheduleFrequency = "weekly";
+        int scheduleWeekday = prefs.getInt(PREF_SCAN_SCHEDULE_WEEKDAY, 1);
+        int scheduleMonthday = prefs.getInt(PREF_SCAN_SCHEDULE_MONTHDAY, 1);
+        if (scheduleWeekday < 1 || scheduleWeekday > 7) scheduleWeekday = 1;
+        if (scheduleMonthday < 1 || scheduleMonthday > 31) scheduleMonthday = 1;
         StringBuilder out = new StringBuilder("<!doctype html><html><head><meta charset=\"utf-8\">")
                 .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
                 .append("<title>OpenDTV TV server</title><style>")
-                .append("body{font:16px sans-serif;max-width:760px;margin:2em auto;padding:0 1em;color:#202124}")
-                .append("a{color:#1769aa}li{margin:.65em 0}.status{padding:1em;background:#eef3f8;border-radius:8px}")
-                .append("button,input{font:inherit;padding:.45em;margin:.3em 0}.scanbox{padding:1em;border:1px solid #ccd3da;border-radius:8px;margin:1em 0}")
+                .append("body{font:16px sans-serif;max-width:900px;margin:2em auto;padding:0 1em;color:#202124;background:#f7f9fc}")
+                .append("a{color:#1769aa}li{margin:.65em 0}.status,.card{padding:1em;background:#fff;border:1px solid #d9e0e8;border-radius:8px}")
+                .append(".stats,.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.7em;margin:1em 0}")
+                .append(".stat strong{font-size:1.4em;display:block}.scanbox{padding:1em;background:#fff;border:1px solid #ccd3da;border-radius:8px;margin:1em 0}")
+                .append("button,input,select{font:inherit;padding:.45em;margin:.3em 0}button{cursor:pointer}")
+                .append(".muted{color:#5f6368}.channel-list{padding-left:1.3em}")
                 .append("</style></head><body><h1>OpenDTV TV server</h1><p class=\"status\" id=\"status\">")
-                .append(html(lastStatus)).append("</p><h2>Links</h2><ul>")
+                .append(html(lastStatus)).append("</p><div class=\"stats\">")
+                .append("<div class=\"card stat\"><strong id=\"ready-count\">0</strong>tuners ready</div>")
+                .append("<div class=\"card stat\"><strong id=\"stream-count\">0</strong>active streams</div>")
+                .append("<div class=\"card stat\"><strong id=\"channel-count\">")
+                .append(channels().size()).append("</strong>channels saved</div></div>")
+                .append("<h2>Server links</h2><ul>")
                 .append("<li><a href=\"/playlist.m3u\">Channel playlist (M3U)</a></li>")
                 .append("<li><a href=\"/epg.xml\">Program guide (XMLTV)</a></li>")
                 .append("<li><a href=\"/status.json\">Server status (JSON)</a></li></ul>")
@@ -1171,23 +1229,45 @@ public final class NetworkTvServerService extends Service {
                 .append("<button id=\"scan-button\" type=\"submit\"")
                 .append(scanRunning ? " disabled" : "").append(">Scan channels now</button></form>")
                 .append("<form id=\"schedule-form\"><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"")
-                .append(scheduleEnabled ? " checked" : "").append("> Enable daily full scan</label><br>")
-                .append("<label>Local scan time: <input type=\"time\" name=\"time\" value=\"")
+                .append(scheduleEnabled ? " checked" : "").append("> Enable recurring full scan</label><br>")
+                .append("<label>Repeat: <select name=\"frequency\" id=\"scan-frequency\">")
+                .append("<option value=\"weekly\"").append("weekly".equals(scheduleFrequency) ? " selected" : "")
+                .append(">Weekly</option><option value=\"monthly\"")
+                .append("monthly".equals(scheduleFrequency) ? " selected" : "").append(">Monthly</option></select></label> ")
+                .append("<label id=\"weekday-field\">Day: <select name=\"weekday\">");
+        String[] weekdayNames = {"", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+        for (int day = 1; day <= 7; day++) {
+            out.append("<option value=\"").append(day).append('"')
+                    .append(day == scheduleWeekday ? " selected" : "").append('>')
+                    .append(weekdayNames[day]).append("</option>");
+        }
+        out.append("</select></label> <label id=\"monthday-field\">Day of month: <select name=\"monthday\">");
+        for (int day = 1; day <= 31; day++) {
+            out.append("<option value=\"").append(day).append('"')
+                    .append(day == scheduleMonthday ? " selected" : "").append('>')
+                    .append(day).append("</option>");
+        }
+        out.append("</select></label><br><label>Local scan time: <input type=\"time\" name=\"time\" value=\"")
                 .append(html(validScanTime(scheduleTime) ? scheduleTime : "03:00"))
                 .append("\" required></label><br><button type=\"submit\">Save scan schedule</button></form>")
                 .append("<p id=\"schedule-status\">")
-                .append(scheduleEnabled ? "Daily scan enabled at " + html(scheduleTime) + "."
-                        : "Daily scan is disabled.")
+                .append(scheduleEnabled ? "Next scans: " + html(scheduleDescription(scheduleFrequency,
+                        scheduleTime, scheduleWeekday, scheduleMonthday)) + "."
+                        : "Recurring scan is disabled.")
                 .append(" Scheduled scans require the server to stay running and an idle tuner.</p>")
-                .append("<p>A full-band scan takes several minutes and uses one idle tuner; active streams on other tuners continue. Viewers on the same multiplex share one tuner.</p>")
-                .append("<p id=\"scan-feedback\" role=\"status\"></p></div><h2>Channels</h2><ul>");
+                .append("<p class=\"muted\">A monthly day beyond the end of a month runs on that month's last day. A full-band scan takes several minutes and uses one idle tuner; active streams on other tuners continue.</p>")
+                .append("<p id=\"scan-feedback\" role=\"status\"></p></div><h2>Tuners</h2>")
+                .append("<ul id=\"tuner-list\" class=\"grid\"></ul><h2>Channels</h2>")
+                .append("<label>Filter channels: <input id=\"channel-filter\" type=\"search\" placeholder=\"Search name or number\"></label>")
+                .append("<ul id=\"channel-list\" class=\"channel-list\">");
         List<Channel> channels = channels();
-        if (channels.isEmpty()) out.append("<li>No scanned channels. Scan channels in OpenDTV first.</li>");
+        if (channels.isEmpty()) out.append("<li id=\"empty-channels\">No scanned channels. Scan channels in OpenDTV first.</li>");
         for (Channel channel : channels) {
             out.append("<li><a href=\"/stream/").append(channel.serviceId).append('/')
                     .append(channel.frequencyKhz).append(".ts\">")
                     .append(html(channel.virtualNumber)).append(' ')
-                    .append(html(channel.name)).append("</a></li>");
+                    .append(html(channel.name)).append("</a> <span class=\"muted\">— ")
+                    .append(channel.frequencyKhz).append(" kHz multiplex</span></li>");
         }
         return out.append("</ul><script>")
                 .append("let wasScanning=").append(scanRunning).append(";")
@@ -1200,14 +1280,31 @@ public final class NetworkTvServerService extends Service {
                 .append("const f=document.getElementById('scan-feedback');const body=new URLSearchParams(new FormData(e.target));try{")
                 .append("const r=await fetch('/schedule',{method:'POST',body});f.textContent=await r.text();refreshStatus();")
                 .append("}catch(error){f.textContent='Schedule request failed: '+error;}});")
+                .append("const frequency=document.getElementById('scan-frequency');")
+                .append("function updateScheduleFields(){const monthly=frequency.value==='monthly';")
+                .append("document.getElementById('weekday-field').hidden=monthly;")
+                .append("document.getElementById('monthday-field').hidden=!monthly;}")
+                .append("frequency.addEventListener('change',updateScheduleFields);updateScheduleFields();")
+                .append("document.getElementById('channel-filter').addEventListener('input',e=>{")
+                .append("const q=e.target.value.toLowerCase();document.querySelectorAll('#channel-list li').forEach(li=>{")
+                .append("li.hidden=!li.textContent.toLowerCase().includes(q);});});")
                 .append("async function refreshStatus(){try{const s=await fetch('/status.json').then(r=>r.json());")
                 .append("if(wasScanning&&!s.scanRunning){location.reload();return;}wasScanning=s.scanRunning;")
                 .append("document.getElementById('status').textContent=s.message+' Ready tuners: '+s.readyTuners;")
+                .append("document.getElementById('ready-count').textContent=s.readyTuners;")
+                .append("document.getElementById('stream-count').textContent=s.activeStreams;")
+                .append("document.getElementById('channel-count').textContent=s.channelCount;")
                 .append("document.getElementById('scan-status').textContent=s.scanStatus;")
                 .append("document.getElementById('scan-button').disabled=s.scanRunning;")
+                .append("const list=document.getElementById('tuner-list');list.replaceChildren();")
+                .append("if(!s.tuners.length){const li=document.createElement('li');li.className='card';li.textContent='No tuner detected. Connect a USB tuner and grant USB access.';list.append(li);}")
+                .append("s.tuners.forEach(t=>{const li=document.createElement('li');li.className='card';")
+                .append("const state=!t.ready?'Unavailable':t.scanning?'Scanning':t.busy?'Streaming':'Idle';")
+                .append("li.textContent=t.device+' — '+state+(t.ready?(t.locked?' · signal locked':' · no signal lock'):'')+")
+                .append("(t.streamCount?' · '+t.streamCount+' stream(s)':'')+(t.frequencyKhz>0?' · '+t.frequencyKhz+' kHz':'');list.append(li);});")
                 .append("document.getElementById('schedule-status').textContent=s.scanScheduleEnabled?")
-                .append("'Daily scan enabled at '+s.scanScheduleTime+'. Keep the server running and leave an idle tuner available.'")
-                .append(":'Daily scan is disabled. Scheduled scans require the server to stay running and an idle tuner.';")
+                .append("'Next scans: '+(s.scanScheduleFrequency==='monthly'?'monthly on day '+s.scanScheduleMonthday:'weekly on '+['','Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][s.scanScheduleWeekday])+' at '+s.scanScheduleTime+'. Last started: '+(s.scanLastRunDate||'never')+'. Keep the server running and leave an idle tuner available.'")
+                .append(":'Recurring scan is disabled. Scheduled scans require the server to stay running and an idle tuner.';")
                 .append("}catch(e){document.getElementById('status').textContent='Status refresh failed';}}")
                 .append("refreshStatus();setInterval(refreshStatus,3000);")
                 .append("</script></body></html>").toString();

@@ -5,18 +5,20 @@ available separately and does not show or start the local video player.
 
 ## Network TV server
 
-Enable the server from the launcher or turn on **Start server automatically when OpenDTV opens**. The status page includes a manual **Scan channels now** action and a daily schedule using the device's local time. Scheduled scans run only while the server is running and an idle tuner is available. The server provides:
+Enable the server from the launcher or turn on **Start server automatically when OpenDTV opens**. The web dashboard at `/` shows server health, detected tuners and their current activity, active stream and saved-channel counts, scan progress, and the channel list. Use the channel filter to find a station, then open its stream link or use one of the client links. The dashboard also supports manual scans and recurring full scans set to **weekly** (choose a weekday) or **monthly** (choose a day of the month), at a local device time. Monthly scans scheduled for a day that does not exist in a given month run on that month's last day. Scans run only while the server is running and an idle tuner is available.
+
+The server provides:
 
 - `http://<device-IP>:9981/` — status page, channel list, tuner availability, and signal errors
 - `http://<device-IP>:9981/playlist.m3u` — scanned channels for VLC and other M3U clients
 - `http://<device-IP>:9981/epg.xml` — XMLTV guide from the latest scan, refreshed with events currently being received
 - `/stream/<service-id>/<frequency-khz>.ts` — MPEG transport stream for each channel
 
-Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. Viewers requesting channels on the same frequency (multiplex) share one GMA Now/PT275 tuner; different frequencies require separate tuners. An active stream waits for a tuner to reconnect after USB removal.
+Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. Viewers requesting channels on the same frequency (multiplex) share one GMA Now/PT275 tuner; different frequencies require separate tuners. Scanned channel and guide data are saved after a successful scan; an interrupted or empty scan does not replace the saved lineup. An active stream waits for a tuner to reconnect after USB removal.
 When no tuner is attached, the status page says so; a weak/no-signal tune is reported rather than silently treated
 as a working stream. Android still requires the USB permission prompt for each dongle.
 
-This is a lightweight HTTP/M3U/XMLTV server, not Tvheadend's HTSP protocol or admin interface. The server has no
+This is a lightweight HTTP/M3U/XMLTV server, not Tvheadend's HTSP protocol or admin interface. Tvheadend-inspired dashboard features are limited to live tuner/stream status, channel search, scan controls, and recurring scan scheduling. The server has no
 authentication or encryption; use it only on a trusted local network. The app launcher is server-focused; local
 video playback is not shown or started.
 
@@ -62,6 +64,13 @@ The multiplex packet router can also be tested without Android:
 javac -d out app/src/main/java/ph/opendtv/ts/PacketSink.java \
       app/src/main/java/ph/opendtv/server/MultiplexPacketRouter.java tools/MultiplexRouterSelfTest.java
 java -cp out ph.opendtv.server.MultiplexRouterSelfTest
+```
+
+Weekly/monthly recurrence rules can be tested without Android:
+
+```
+javac -d out app/src/main/java/ph/opendtv/server/ScanSchedule.java tools/ScanScheduleSelfTest.java
+java -cp out ScanScheduleSelfTest
 ```
 
 ## Notes and known limits
