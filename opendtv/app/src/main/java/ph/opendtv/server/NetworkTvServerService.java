@@ -725,16 +725,9 @@ public final class NetworkTvServerService extends Service {
                 node.frequencyKhz = frequency;
                 if (!locked) continue;
 
-                long deadline = System.currentTimeMillis() + 10_000;
-                long firstServiceAt = 0;
-                List<ServiceInfo> services = Collections.emptyList();
+                ChannelScanWindow window = new ChannelScanWindow(android.os.SystemClock.elapsedRealtime());
                 while (!stopping && !scanCancelRequested && node.ready && node.source.isReady()
-                        && System.currentTimeMillis() < deadline) {
-                    services = scanServices(demux);
-                    long currentTime = System.currentTimeMillis();
-                    if (!services.isEmpty() && firstServiceAt == 0) firstServiceAt = currentTime;
-                    if (firstServiceAt != 0 && allScanServicesNamed(services)
-                            && currentTime - firstServiceAt >= 1500) break;
+                        && !window.isComplete(android.os.SystemClock.elapsedRealtime())) {
                     try {
                         Thread.sleep(250);
                     } catch (InterruptedException e) {
@@ -743,7 +736,7 @@ public final class NetworkTvServerService extends Service {
                         break;
                     }
                 }
-                services = scanServices(demux);
+                List<ServiceInfo> services = window.services(demux);
                 for (ServiceInfo service : services) {
                     String channelKey = frequency + "|" + service.serviceId;
                     if (channelKeys.add(channelKey)) {
@@ -797,22 +790,6 @@ public final class NetworkTvServerService extends Service {
             }
             publishStatus();
         }
-    }
-
-    private static List<ServiceInfo> scanServices(TsDemux demux) {
-        List<ServiceInfo> services = new ArrayList<>();
-        for (ServiceInfo service : demux.getServices()) {
-            if (service.pmtSeen && !service.streams.isEmpty() && service.hasVideo()) services.add(service);
-        }
-        return services;
-    }
-
-    private static boolean allScanServicesNamed(List<ServiceInfo> services) {
-        if (services.isEmpty()) return false;
-        for (ServiceInfo service : services) {
-            if (service.name.isEmpty() || "--".equals(service.virtualNumber)) return false;
-        }
-        return true;
     }
 
     private static String safeChannelField(String value) {

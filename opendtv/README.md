@@ -14,7 +14,7 @@ The server provides:
 - `http://<device-IP>:9981/epg.xml` — XMLTV guide from the latest scan, refreshed with events currently being received
 - `/stream/<service-id>/<frequency-khz>.ts` — MPEG transport stream for each channel
 
-Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. Viewers requesting channels on the same frequency (multiplex) share one GMA Now/PT275 tuner; different frequencies require separate tuners. Scanned channel and guide data are saved after a successful scan; an interrupted or empty scan does not replace the saved lineup. An active stream waits for a tuner to reconnect after USB removal.
+Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. The scanner observes each locked frequency for 10 seconds to allow later service information to arrive. Viewers requesting channels on the same frequency (multiplex) share one GMA Now/PT275 tuner; different frequencies require separate tuners. Scanned channel and guide data are saved after a successful scan; an interrupted or empty scan does not replace the saved lineup. An active stream waits for a tuner to reconnect after USB removal.
 When no tuner is attached, the status page says so; a weak/no-signal tune is reported rather than silently treated
 as a working stream. Android still requires the USB permission prompt for each dongle.
 

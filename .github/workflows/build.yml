@@ -25,6 +25,13 @@ jobs:
       - name: Configure local Android SDK path
         working-directory: opendtv
         run: printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+      - name: Test channel scan
+        working-directory: opendtv
+        run: |
+          mkdir -p /tmp/opendtv-scan-test
+          javac -d /tmp/opendtv-scan-test $(find app/src/main/java/ph/opendtv/ts -name '*.java' ! -name RecordingPacketSink.java) \
+            app/src/main/java/ph/opendtv/server/ChannelScanWindow.java tools/ChannelScanWindowSelfTest.java
+          java -cp /tmp/opendtv-scan-test ph.opendtv.server.ChannelScanWindowSelfTest
       - name: Build debug APK
         working-directory: opendtv
         run: bash ./gradlew --no-daemon :app:assembleDebug
