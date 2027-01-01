@@ -50,6 +50,7 @@ import ph.opendtv.source.SignalStatus;
 import ph.opendtv.source.TsSource;
 import ph.opendtv.source.UsbTunerSource;
 import ph.opendtv.ts.EpgEvent;
+import ph.opendtv.ts.PacketSink;
 import ph.opendtv.ts.ServiceFilter;
 import ph.opendtv.ts.ServiceInfo;
 import ph.opendtv.ts.TsDemux;
@@ -125,9 +126,11 @@ public final class NetworkTvServerService extends Service {
         volatile boolean initializing = true;
         volatile boolean ready;
         volatile boolean scanning;
+        volatile boolean streamSetup;
         volatile int frequencyKhz = -1;
         volatile String error = "";
-        volatile StreamSession active;
+        volatile MultiplexPacketRouter router;
+        final Set<StreamSession> streams = new HashSet<>();
 
         TunerNode(UsbDevice device, UsbTunerSource source) {
             this.device = device;
@@ -153,6 +156,7 @@ public final class NetworkTvServerService extends Service {
                 pipe.close();
             }
         }
+
     }
 
     @Override
@@ -379,12 +383,15 @@ public final class NetworkTvServerService extends Service {
     private void removeTuner(TunerNode node) {
         node.ready = false;
         node.demux.setPacketSink(null);
-        StreamSession session;
+        List<StreamSession> disconnected;
         synchronized (tunerLock) {
-            session = node.active;
-            node.active = null;
+            disconnected = new ArrayList<>(node.streams);
+            node.streams.clear();
+            node.router = null;
+            node.streamSetup = false;
+            node.frequencyKhz = -1;
         }
-        if (session != null) session.tunerLost(node);
+        for (StreamSession session : disconnected) session.tunerLost(node);
         tunerWorkers.execute(() -> {
             synchronized (node.operationLock) {
                 node.source.stop();
@@ -630,7 +637,8 @@ public final class NetworkTvServerService extends Service {
             }
             synchronized (tunerLock) {
                 for (TunerNode node : tuners.values()) {
-                    if (node.ready && node.source.isReady() && node.active == null && !node.scanning) {
+                    if (node.ready && node.source.isReady() && node.streams.isEmpty()
+                            && !node.streamSetup && !node.scanning) {
                         selected = node;
                         node.scanning = true;
                         break;
@@ -786,16 +794,40 @@ public final class NetworkTvServerService extends Service {
         return value.length() <= maxLength ? value : value.substring(0, maxLength);
     }
 
-    private boolean attachSession(StreamSession session) {
+    private synchronized boolean attachSession(StreamSession session) {
+        TsPipe oldPipe = session.pipe;
+        TsPipe pipe = new TsPipe(2 * 1024 * 1024);
+        session.pipe = pipe;
+        oldPipe.close();
+
         TunerNode node = null;
+        MultiplexPacketRouter sharedRouter = null;
+        ServiceInfo sharedService = null;
         synchronized (tunerLock) {
             for (TunerNode candidate : tuners.values()) {
-                if (candidate.ready && candidate.source.isReady() && candidate.active == null
-                        && !candidate.scanning) {
-                    node = candidate;
-                    candidate.active = session;
-                    session.tuner = candidate;
-                    break;
+                if (!candidate.ready || !candidate.source.isReady() || candidate.scanning
+                        || candidate.streamSetup || candidate.frequencyKhz != session.channel.frequencyKhz
+                        || candidate.router == null || candidate.streams.isEmpty()) continue;
+                sharedService = findService(candidate.demux, session.channel.serviceId);
+                if (sharedService == null) continue;
+                node = candidate;
+                sharedRouter = candidate.router;
+                candidate.streams.add(session);
+                session.tuner = candidate;
+                sharedRouter.add(session,
+                        new ServiceFilter(pipe, candidate.demux.getTsId(), sharedService));
+                break;
+            }
+            if (node == null) {
+                for (TunerNode candidate : tuners.values()) {
+                    if (candidate.ready && candidate.source.isReady() && candidate.streams.isEmpty()
+                            && !candidate.streamSetup && !candidate.scanning) {
+                        node = candidate;
+                        candidate.streamSetup = true;
+                        candidate.streams.add(session);
+                        session.tuner = candidate;
+                        break;
+                    }
                 }
             }
         }
@@ -803,50 +835,72 @@ public final class NetworkTvServerService extends Service {
             session.status = noTunerMessage();
             return false;
         }
+        if (sharedRouter != null) {
+            session.status = "Streaming " + safeName(session.channel.name) + " through "
+                    + node.device.getDeviceName() + " (shared multiplex).";
+            lastStatus = session.status;
+            publishStatus();
+            return true;
+        }
 
-        TsPipe oldPipe = session.pipe;
-        node.demux.setPacketSink(null);
+        TunerNode assigned = node;
         TsDemux demux = new TsDemux();
-        node.demux = demux;
-        TsPipe pipe = new TsPipe(2 * 1024 * 1024);
-        session.pipe = pipe;
-        if (oldPipe != pipe) oldPipe.close();
-
+        MultiplexPacketRouter router = new MultiplexPacketRouter();
+        assigned.demux.setPacketSink(null);
+        assigned.demux = demux;
         boolean locked;
-        synchronized (node.operationLock) {
-            if (!node.ready || !node.source.isReady()) {
+        synchronized (assigned.operationLock) {
+            if (!assigned.ready || !assigned.source.isReady()) {
                 session.status = "Tuner disconnected; waiting to reconnect.";
-                releaseNode(session, node);
+                releaseNode(session, assigned);
                 return false;
             }
-            SignalStatus currentSignal = node.source.getSignalStatus();
-            locked = node.frequencyKhz == session.channel.frequencyKhz
+            SignalStatus currentSignal = assigned.source.getSignalStatus();
+            locked = assigned.frequencyKhz == session.channel.frequencyKhz
                     && currentSignal != null && currentSignal.locked;
-            if (!locked) {
-                locked = node.source.tune(session.channel.frequencyKhz);
-                node.frequencyKhz = session.channel.frequencyKhz;
-            }
+            if (!locked) locked = assigned.source.tune(session.channel.frequencyKhz);
         }
         if (!locked) {
             session.status = "Weak or no signal on " + safeName(session.channel.name) + ".";
-            releaseNode(session, node);
+            releaseNode(session, assigned);
             lastStatus = session.status;
             return false;
         }
 
         ServiceInfo service = waitForService(demux, session.channel.serviceId);
-        if (service == null || !node.ready || session.tuner != node) {
+        if (service == null || !assigned.ready || session.tuner != assigned) {
             session.status = "Weak or no signal, or channel data was not received for "
                     + safeName(session.channel.name) + ".";
-            releaseNode(session, node);
+            releaseNode(session, assigned);
             lastStatus = session.status;
             return false;
         }
-        demux.setPacketSink(new ServiceFilter(pipe, demux.getTsId(), service));
+        router.add(session, new ServiceFilter(pipe, demux.getTsId(), service));
+        synchronized (tunerLock) {
+            if (!assigned.ready || session.tuner != assigned
+                    || !assigned.streams.contains(session)) {
+                router.remove(session);
+                session.status = "Tuner disconnected; waiting to reconnect.";
+                releaseNode(session, assigned);
+                return false;
+            }
+            assigned.frequencyKhz = session.channel.frequencyKhz;
+            assigned.router = router;
+            assigned.streamSetup = false;
+            demux.setPacketSink(router);
+        }
         session.status = "Streaming " + safeName(session.channel.name) + " through "
-                + node.device.getDeviceName() + ".";
+                + assigned.device.getDeviceName() + ".";
         lastStatus = session.status;
+        publishStatus();
         return true;
+    }
+
+    private static ServiceInfo findService(TsDemux demux, int serviceId) {
+        for (ServiceInfo service : demux.getServices()) {
+            if (service.serviceId == serviceId && service.pmtSeen && !service.streams.isEmpty()) return service;
+        }
+        return null;
     }
 
     private ServiceInfo waitForService(TsDemux demux, int serviceId) {
@@ -900,19 +954,21 @@ public final class NetworkTvServerService extends Service {
     }
 
     private void releaseNode(StreamSession session, TunerNode node) {
-        node.demux.setPacketSink(null);
-        boolean anotherStreamActive = false;
+        boolean idle;
         synchronized (tunerLock) {
-            if (node.active == session) node.active = null;
-            for (TunerNode candidate : tuners.values()) {
-                if (candidate.active != null) {
-                    anotherStreamActive = true;
-                    break;
-                }
+            MultiplexPacketRouter router = node.router;
+            if (router != null) router.remove(session);
+            node.streams.remove(session);
+            idle = node.streams.isEmpty();
+            if (idle) {
+                node.demux.setPacketSink(null);
+                node.router = null;
             }
+            node.streamSetup = false;
         }
         if (session.tuner == node) session.tuner = null;
-        if (!anotherStreamActive && lastStatus.startsWith("Streaming ")) lastStatus = "Tuner available.";
+        if (idle && lastStatus.startsWith("Streaming ")) lastStatus = "Tuner available.";
+        publishStatus();
     }
 
     private void closeSession(StreamSession session) {
@@ -938,10 +994,11 @@ public final class NetworkTvServerService extends Service {
             for (TunerNode node : tuners.values()) {
                 if (!node.ready) continue;
                 ready++;
-                if (node.active != null) busy++;
+                if (!node.streams.isEmpty() || node.streamSetup) busy++;
                 if (node.scanning) scanning++;
             }
-            if (ready > 0 && busy == ready) return "All connected tuners are busy. Try again when a stream ends.";
+            if (ready > 0 && busy == ready && scanning == 0)
+                return "All connected tuners are busy. Try again when a stream ends.";
             if (ready > 0 && busy + scanning == ready) return "All connected tuners are busy with streams or a scan.";
             if (!permissionPending.isEmpty()) return "Allow USB access for the tuner in the Android permission prompt.";
         }
@@ -1085,7 +1142,8 @@ public final class NetworkTvServerService extends Service {
                 out.append("{\"device\":\"").append(json(node.device.getDeviceName()))
                         .append("\",\"ready\":").append(node.ready)
                         .append(",\"locked\":").append(signal != null && signal.locked)
-                        .append(",\"busy\":").append(node.active != null)
+                        .append(",\"busy\":").append(!node.streams.isEmpty() || node.streamSetup)
+                        .append(",\"streamCount\":").append(node.streams.size())
                         .append(",\"scanning\":").append(node.scanning)
                         .append(",\"frequencyKhz\":").append(node.frequencyKhz).append('}');
             }
@@ -1121,7 +1179,7 @@ public final class NetworkTvServerService extends Service {
                 .append(scheduleEnabled ? "Daily scan enabled at " + html(scheduleTime) + "."
                         : "Daily scan is disabled.")
                 .append(" Scheduled scans require the server to stay running and an idle tuner.</p>")
-                .append("<p>A full-band scan takes several minutes and uses one idle tuner; active streams on other tuners continue.</p>")
+                .append("<p>A full-band scan takes several minutes and uses one idle tuner; active streams on other tuners continue. Viewers on the same multiplex share one tuner.</p>")
                 .append("<p id=\"scan-feedback\" role=\"status\"></p></div><h2>Channels</h2><ul>");
         List<Channel> channels = channels();
         if (channels.isEmpty()) out.append("<li>No scanned channels. Scan channels in OpenDTV first.</li>");

@@ -12,8 +12,7 @@ Enable the server from the launcher or turn on **Start server automatically when
 - `http://<device-IP>:9981/epg.xml` — XMLTV guide from the latest scan, refreshed with events currently being received
 - `/stream/<service-id>/<frequency-khz>.ts` — MPEG transport stream for each channel
 
-Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. Each simultaneous stream reserves one GMA Now/PT275 tuner, so
-multiple viewers need multiple attached tuners. An active stream waits for a tuner to reconnect after USB removal.
+Run a channel scan before connecting a client. A full-band scan takes several minutes and reserves one idle tuner; streams on other tuners can continue. Viewers requesting channels on the same frequency (multiplex) share one GMA Now/PT275 tuner; different frequencies require separate tuners. An active stream waits for a tuner to reconnect after USB removal.
 When no tuner is attached, the status page says so; a weak/no-signal tune is reported rather than silently treated
 as a working stream. Android still requires the USB permission prompt for each dongle.
 
@@ -43,7 +42,7 @@ The tuner locks and plays on a real PT275. Changes after the first hardware test
 | TS demux and PAT/PMT/SDT/NIT/EIT/TDT-TOT parser | Done and tested (`tools/TsSelfTest.java`) |
 | Single-service MPEG-TS filter | Done and tested |
 | M3U, XMLTV and MPEG-TS HTTP server | Added in this fork; test with attached hardware |
-| Multiple active viewer sessions | One attached dongle reserved per stream |
+| Multiple active viewer sessions | One tuner shared by viewers on the same multiplex; one tuner per distinct active frequency |
 | IT9175 init, tuning, lock and signal registers | Ported and diff-tested against vendor-library traces; hardware behavior depends on the connected device |
 
 The app's launcher and user interface focus on server control. The inherited local player, Android TV input,
@@ -55,6 +54,14 @@ analyzer, and datacast screens are not registered or exposed by this fork.
 javac -d out $(find app/src/main/java/ph/opendtv/ts -name '*.java' ! -name 'RecordingPacketSink.java') \
       app/src/main/java/ph/opendtv/source/{TsSource,SignalStatus,FileTsSource}.java tools/TsSelfTest.java
 java -cp out TsSelfTest
+```
+
+The multiplex packet router can also be tested without Android:
+
+```
+javac -d out app/src/main/java/ph/opendtv/ts/PacketSink.java \
+      app/src/main/java/ph/opendtv/server/MultiplexPacketRouter.java tools/MultiplexRouterSelfTest.java
+java -cp out ph.opendtv.server.MultiplexRouterSelfTest
 ```
 
 ## Notes and known limits
@@ -72,6 +79,6 @@ java -cp out TsSelfTest
 ph.opendtv.ts       pure Java: TsDemux, SectionAssembler, ServiceFilter, TsPipe, models
 ph.opendtv.source   TsSource, FileTsSource (pure Java), UsbTunerSource (Android)
 ph.opendtv.player   inherited local player module (not exposed by this fork)
-ph.opendtv.server   NetworkTvServerService: HTTP, tuner discovery, M3U/XMLTV, stream allocation
+ph.opendtv.server   NetworkTvServerService: HTTP, tuner discovery, multiplex sharing, M3U/XMLTV, stream allocation
 ph.opendtv          ServerActivity control UI and MainActivity channel-scan utility
 ```
